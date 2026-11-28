@@ -74,9 +74,9 @@ impl BlueshiftLevel {
     #[must_use]
     pub const fn max_nodes(self) -> usize {
         match self {
-            Self::Easy => 1_000,
-            Self::Medium => 10_000,
-            Self::Hard => 80_000,
+            Self::Easy => 10_000,
+            Self::Medium => 100_000,
+            Self::Hard => 1_000_000,
         }
     }
 

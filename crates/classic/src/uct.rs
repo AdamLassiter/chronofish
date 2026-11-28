@@ -25,8 +25,8 @@ pub struct CarlsenConfig {
 impl Default for CarlsenConfig {
     fn default() -> Self {
         Self {
-            iterations: 1200,
-            rollout_actions: 12,
+            iterations: 12000,
+            rollout_actions: 24,
             exploration: 1.4,
             capture_bias: 0.7,
         }
