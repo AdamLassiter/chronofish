@@ -192,7 +192,7 @@ async fn register(
     State(state): State<AppState>,
     Json(body): Json<RegisterBody>,
 ) -> Result<Json<SessionResponse>, ApiError> {
-    let username = normalize_username(&body.username)?;
+    let username = validate_new_username(&body.username)?;
     validate_password(&body.password)?;
     let display_name = body
         .display_name
@@ -225,7 +225,7 @@ async fn login(
     State(state): State<AppState>,
     Json(body): Json<LoginBody>,
 ) -> Result<Json<SessionResponse>, ApiError> {
-    let username = normalize_username(&body.username)?;
+    let username = normalize_username(&body.username);
     let record = state
         .database
         .auth_by_username(&username)
@@ -348,7 +348,7 @@ async fn create_game(
 ) -> Result<Json<GameDetail>, ApiError> {
     run_game_work(move || {
         let user = authenticated_user(&state, &headers)?;
-        let opponent_name = normalize_username(&body.opponent)?;
+        let opponent_name = normalize_username(&body.opponent);
         let opponent = state
             .database
             .auth_by_username(&opponent_name)
@@ -931,8 +931,16 @@ fn bearer_token(headers: &HeaderMap) -> Result<&str, ApiError> {
         .ok_or_else(|| ApiError::unauthorized("sign in first"))
 }
 
-fn normalize_username(value: &str) -> Result<String, ApiError> {
-    let username = value.trim().to_ascii_lowercase();
+/// Canonical form for looking up an existing account. Lookups don't apply the
+/// registration rules: bot accounts are seeded by the server and may be longer
+/// (`bot-deep-blueshift-medium` is 25 characters).
+fn normalize_username(value: &str) -> String {
+    value.trim().to_ascii_lowercase()
+}
+
+/// Canonical form of a username for a new account, which must fit the sign-up rules.
+fn validate_new_username(value: &str) -> Result<String, ApiError> {
+    let username = normalize_username(value);
     if !(3..=24).contains(&username.len())
         || !username
             .chars()
@@ -1013,7 +1021,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use chronofish_classic::BobbyFissureBot;
+    use chronofish_classic::{BlueshiftLevel, BobbyFissureBot, DeepBlueshift};
     use chronofish_core::{AiDecision, AiProfile, Game};
 
     struct FailsOnceBot {
@@ -1231,6 +1239,48 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(stale_response["error"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn bots_with_names_longer_than_the_sign_up_limit_can_be_challenged() {
+        let state = AppState::new(
+            Database::in_memory().expect("database"),
+            vec![Box::new(DeepBlueshift::level(BlueshiftLevel::Medium))],
+        )
+        .expect("state");
+        let app = router(state);
+        let (status, session) = request(
+            &app,
+            "POST",
+            "/api/auth/register",
+            None,
+            Some(json!({"username": "challenger", "password": "correct horse battery staple"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let token = session["token"].as_str().expect("token");
+        let opponent = "bot-deep-blueshift-medium";
+        assert!(opponent.len() > 24);
+
+        let (status, response) = request(
+            &app,
+            "POST",
+            "/api/games",
+            Some(token),
+            Some(json!({"opponent": opponent, "ruleset": "standard", "playAs": "white"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+
+        let (status, _) = request(
+            &app,
+            "POST",
+            "/api/auth/register",
+            None,
+            Some(json!({"username": "a".repeat(25), "password": "correct horse battery staple"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
