@@ -1,9 +1,17 @@
 /** Sign-in identity, the lobby, opening games and polling. */
 
+import { openAdmin } from "./admin.js";
 import { loadAnalyses, resetAnalyses } from "./analysis.js";
 import { api } from "./api.js";
 import { renderGame } from "./board.js";
-import { element, errorMessage, escapeHtml, notice, show } from "./dom.js";
+import {
+  element,
+  errorMessage,
+  escapeHtml,
+  iconButton,
+  notice,
+  show,
+} from "./dom.js";
 import { currentUser, state } from "./state.js";
 import { GameDetail, GameSummary, Ruleset, User } from "./types.js";
 
@@ -13,8 +21,15 @@ export function setIdentity(): void {
     node.replaceChildren();
     return;
   }
-  node.innerHTML = `<span><strong>${escapeHtml(state.user.displayName)}</strong><br><small>${state.user.rating} Elo</small></span><button id="logout">Sign out</button>`;
-  element<HTMLButtonElement>("#logout").onclick = () => void logout();
+  const name = document.createElement("span");
+  name.innerHTML = `<strong>${escapeHtml(state.user.displayName)}</strong><br><small>${state.user.rating} Elo</small>`;
+  const logoutButton = iconButton("logout", "Sign out", "logout");
+  logoutButton.onclick = () => void logout();
+  const admin = state.user.isAdmin
+    ? iconButton("admin", "Admin", "open-admin")
+    : null;
+  node.replaceChildren(name, ...(admin ? [admin] : []), logoutButton);
+  if (admin) admin.onclick = () => openAdmin();
 }
 
 export async function logout(): Promise<void> {

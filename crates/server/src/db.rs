@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chronofish_core::{Game, GameOutcome, Ruleset, Side};
+use chronofish_core::{Game, Ruleset, Side};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 
@@ -80,6 +80,25 @@ pub(crate) struct Job {
     pub finished_at: Option<i64>,
 }
 
+/// A job as listed for administrators: everything but its (possibly large) result.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct JobSummary {
+    pub id: i64,
+    pub kind: String,
+    pub game_id: Option<i64>,
+    pub payload: serde_json::Value,
+    pub status: String,
+    pub progress: i64,
+    pub total: i64,
+    pub error: Option<String>,
+    /// Display name of the account that asked for it; none for scheduled jobs.
+    pub requested_by: Option<String>,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+}
+
 /// A recorded action together with the game state it produced.
 #[derive(Clone, Debug)]
 pub(crate) struct ActionState {
@@ -146,11 +165,9 @@ impl Database {
     }
 
     fn migrate(&self) -> rusqlite::Result<()> {
-        self.connection
-            .lock()
-            .expect("database mutex poisoned")
-            .execute_batch(
-                "
+        let connection = self.connection.lock().expect("database mutex poisoned");
+        connection.execute_batch(
+            "
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY,
                 username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -238,7 +255,72 @@ impl Database {
              WHERE username = 'bot-chronofish-cpu' AND is_bot = 1
                AND NOT EXISTS (SELECT 1 FROM users WHERE username = 'bot-chronofish');
             ",
+        )?;
+        add_column_once(
+            &connection,
+            "users",
+            "is_admin",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Ok(())
+    }
+
+    /// Whether the account may use the administration views.
+    pub fn is_admin(&self, user_id: i64) -> rusqlite::Result<bool> {
+        self.connection
+            .lock()
+            .expect("database mutex poisoned")
+            .query_row(
+                "SELECT is_admin FROM users WHERE id = ?1",
+                [user_id],
+                |row| row.get(0),
             )
+            .optional()
+            .map(|admin| admin.unwrap_or(false))
+    }
+
+    /// Makes the named human accounts administrators. Accounts that don't exist yet
+    /// are skipped; grants are never revoked here. Returns how many were granted.
+    pub fn grant_admins(&self, usernames: &[String]) -> rusqlite::Result<usize> {
+        let connection = self.connection.lock().expect("database mutex poisoned");
+        let mut granted = 0;
+        for username in usernames {
+            granted += connection.execute(
+                "UPDATE users SET is_admin = 1 WHERE username = ?1 AND is_bot = 0",
+                [username],
+            )?;
+        }
+        Ok(granted)
+    }
+
+    /// The most recent jobs of every kind, newest first, for the administration view.
+    pub fn recent_jobs(&self, limit: i64) -> rusqlite::Result<Vec<JobSummary>> {
+        let connection = self.connection.lock().expect("database mutex poisoned");
+        let mut statement = connection.prepare(
+            "SELECT jobs.id, kind, game_id, payload_json, status, progress, total, error,
+                    users.display_name, jobs.created_at, started_at, finished_at
+             FROM jobs LEFT JOIN users ON users.id = jobs.requested_by
+             ORDER BY jobs.id DESC LIMIT ?1",
+        )?;
+        statement
+            .query_map([limit], |row| {
+                Ok(JobSummary {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    game_id: row.get(2)?,
+                    payload: serde_json::from_str(&row.get::<_, String>(3)?)
+                        .unwrap_or(serde_json::Value::Null),
+                    status: row.get(4)?,
+                    progress: row.get(5)?,
+                    total: row.get(6)?,
+                    error: row.get(7)?,
+                    requested_by: row.get(8)?,
+                    created_at: row.get(9)?,
+                    started_at: row.get(10)?,
+                    finished_at: row.get(11)?,
+                })
+            })?
+            .collect()
     }
 
     pub fn create_human(
@@ -512,7 +594,7 @@ impl Database {
         game_id: Option<i64>,
         dedupe_key: &str,
         payload: &serde_json::Value,
-        requested_by: i64,
+        requested_by: Option<i64>,
     ) -> Result<Job, Box<dyn std::error::Error>> {
         let connection = self.connection.lock().expect("database mutex poisoned");
         connection.execute(
@@ -539,21 +621,73 @@ impl Database {
         )?
     }
 
-    /// Takes the oldest queued job and marks it running.
-    pub fn claim_next_job(&self) -> Result<Option<Job>, Box<dyn std::error::Error>> {
+    /// Queues a job of `kind` only if no other job of that kind is queued or running,
+    /// checked and inserted in one statement so two callers can't both queue one.
+    /// Returns the new job, or `None` when one was already pending.
+    pub fn enqueue_exclusive_job(
+        &self,
+        kind: &str,
+        dedupe_key: &str,
+        payload: &serde_json::Value,
+        requested_by: Option<i64>,
+    ) -> Result<Option<Job>, Box<dyn std::error::Error>> {
+        let connection = self.connection.lock().expect("database mutex poisoned");
+        let job = connection
+            .query_row(
+                &format!(
+                    "INSERT INTO jobs (kind, dedupe_key, payload_json, requested_by, created_at)
+                     SELECT ?1, ?2, ?3, ?4, ?5
+                     WHERE NOT EXISTS (SELECT 1 FROM jobs
+                                       WHERE kind = ?1 AND status IN ('queued', 'running'))
+                     RETURNING {JOB_COLUMNS}"
+                ),
+                params![
+                    kind,
+                    dedupe_key,
+                    serde_json::to_string(payload)?,
+                    requested_by,
+                    now()
+                ],
+                job_from_row,
+            )
+            .optional()?;
+        job.transpose()
+    }
+
+    /// Takes the oldest queued job of `kind` and marks it running.
+    pub fn claim_next_job(&self, kind: &str) -> Result<Option<Job>, Box<dyn std::error::Error>> {
         let connection = self.connection.lock().expect("database mutex poisoned");
         let job = connection
             .query_row(
                 &format!(
                     "UPDATE jobs SET status = 'running', started_at = ?1
-                     WHERE id = (SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1)
+                     WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND kind = ?2
+                                 ORDER BY id LIMIT 1)
                      RETURNING {JOB_COLUMNS}"
                 ),
-                [now()],
+                params![now(), kind],
                 job_from_row,
             )
             .optional()?;
         job.transpose()
+    }
+
+    /// Saves a running job's partial result, so it can resume after a restart.
+    pub fn job_checkpoint(
+        &self,
+        id: i64,
+        result: &serde_json::Value,
+        progress: i64,
+        total: i64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.connection
+            .lock()
+            .expect("database mutex poisoned")
+            .execute(
+                "UPDATE jobs SET result_json = ?1, progress = ?2, total = ?3 WHERE id = ?4",
+                params![serde_json::to_string(result)?, progress, total, id],
+            )?;
+        Ok(())
     }
 
     pub fn job_progress(&self, id: i64, progress: i64, total: i64) -> rusqlite::Result<()> {
@@ -754,6 +888,11 @@ impl Database {
             .collect()
     }
 
+    pub fn bug_report(&self, id: i64) -> Result<Option<BugReport>, Box<dyn std::error::Error>> {
+        let connection = self.connection.lock().expect("database mutex poisoned");
+        Self::bug_report_by_id_on(&connection, id)
+    }
+
     pub fn close_bug_report(
         &self,
         id: i64,
@@ -868,10 +1007,42 @@ impl Database {
             ],
         )?;
         if let Some(outcome) = game.outcome() {
-            finish_and_rate(&transaction, game_id, outcome, timestamp)?;
+            finish_and_rate(
+                &transaction,
+                game_id,
+                outcome.winner,
+                &format!("{:?}", outcome.reason),
+                timestamp,
+            )?;
         }
         transaction.commit()?;
         Ok(next_version)
+    }
+}
+
+impl Database {
+    /// Ends an active game that has no result on the board (an action limit, a
+    /// forfeit, or a result assumed without playing) and rates it like any other.
+    pub fn finish_game(
+        &self,
+        game_id: i64,
+        winner: Option<Side>,
+        reason: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let timestamp = now();
+        let mut connection = self.connection.lock().expect("database mutex poisoned");
+        let transaction = connection.transaction()?;
+        let changed = transaction.execute(
+            "UPDATE games SET version = version + 1, updated_at = ?1
+             WHERE id = ?2 AND status = 'active'",
+            params![timestamp, game_id],
+        )?;
+        if changed == 0 {
+            return Err("only an active game can be finished".into());
+        }
+        finish_and_rate(&transaction, game_id, winner, reason, timestamp)?;
+        transaction.commit()?;
+        Ok(())
     }
 }
 
@@ -914,7 +1085,8 @@ impl StoredGame {
 fn finish_and_rate(
     transaction: &Transaction<'_>,
     game_id: i64,
-    outcome: GameOutcome,
+    winner: Option<Side>,
+    reason: &str,
     timestamp: i64,
 ) -> rusqlite::Result<()> {
     let (attacker_id, defender_id, rated): (i64, i64, bool) = transaction.query_row(
@@ -937,7 +1109,7 @@ fn finish_and_rate(
     )?;
     let expected_attacker =
         1.0 / (1.0 + 10_f64.powf(f64::from(defender_rating - attacker_rating) / 400.0));
-    let attacker_score = match outcome.winner {
+    let attacker_score = match winner {
         Some(Side::White) => 1.0,
         Some(Side::Black) => 0.0,
         None => 0.5,
@@ -951,7 +1123,7 @@ fn finish_and_rate(
         "UPDATE users SET rating = rating - ?1, games_played = games_played + 1 WHERE id = ?2",
         params![delta, defender_id],
     )?;
-    let winner_id = outcome.winner.map(|winner| {
+    let winner_id = winner.map(|winner| {
         if winner == Side::White {
             attacker_id
         } else {
@@ -961,12 +1133,7 @@ fn finish_and_rate(
     transaction.execute(
         "UPDATE games SET status = 'finished', winner_id = ?1, outcome_reason = ?2,
                           rated = 1, finished_at = ?3, updated_at = ?3 WHERE id = ?4",
-        params![
-            winner_id,
-            format!("{:?}", outcome.reason),
-            timestamp,
-            game_id
-        ],
+        params![winner_id, reason, timestamp, game_id],
     )?;
     Ok(())
 }
@@ -996,6 +1163,27 @@ fn job_from_row(
             finished_at,
         })
     })())
+}
+
+/// Adds a column introduced after the table was first created. SQLite has no
+/// `ADD COLUMN IF NOT EXISTS`, so check the table's columns first.
+fn add_column_once(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> rusqlite::Result<()> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        params![table, column],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        connection.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+        ))?;
+    }
+    Ok(())
 }
 
 fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserRecord> {
@@ -1053,30 +1241,36 @@ mod tests {
         let (database, user) = queue_fixture();
         let payload = serde_json::json!({ "engine": "x" });
         let first = database
-            .enqueue_job("analysis", None, "k", &payload, user)
+            .enqueue_job("analysis", None, "k", &payload, Some(user))
             .unwrap();
         assert_eq!(first.status, "queued");
         let again = database
-            .enqueue_job("analysis", None, "k", &payload, user)
+            .enqueue_job("analysis", None, "k", &payload, Some(user))
             .unwrap();
         assert_eq!(again.id, first.id);
 
-        let claimed = database.claim_next_job().unwrap().expect("claimed");
+        let claimed = database
+            .claim_next_job("analysis")
+            .unwrap()
+            .expect("claimed");
         database
             .finish_job(claimed.id, &serde_json::json!(1))
             .unwrap();
         let done = database
-            .enqueue_job("analysis", None, "k", &payload, user)
+            .enqueue_job("analysis", None, "k", &payload, Some(user))
             .unwrap();
         assert_eq!(done.status, "done", "finished jobs are not repeated");
 
         let other = database
-            .enqueue_job("analysis", None, "other", &payload, user)
+            .enqueue_job("analysis", None, "other", &payload, Some(user))
             .unwrap();
-        database.claim_next_job().unwrap().expect("claimed");
+        database
+            .claim_next_job("analysis")
+            .unwrap()
+            .expect("claimed");
         database.fail_job(other.id, "boom").unwrap();
         let retried = database
-            .enqueue_job("analysis", None, "other", &payload, user)
+            .enqueue_job("analysis", None, "other", &payload, Some(user))
             .unwrap();
         assert_eq!(retried.id, other.id);
         assert_eq!(retried.status, "queued");
@@ -1084,29 +1278,94 @@ mod tests {
     }
 
     #[test]
+    fn exclusive_jobs_wait_for_the_previous_one_of_their_kind() {
+        let (database, user) = queue_fixture();
+        let payload = serde_json::json!({});
+        let first = database
+            .enqueue_exclusive_job("tournament", "t1", &payload, None)
+            .unwrap()
+            .expect("nothing pending yet");
+        assert!(
+            database
+                .enqueue_exclusive_job("tournament", "t2", &payload, None)
+                .unwrap()
+                .is_none(),
+            "queued"
+        );
+        // Another kind is unaffected.
+        database
+            .enqueue_job("analysis", None, "a", &payload, Some(user))
+            .unwrap();
+        let running = database
+            .claim_next_job("tournament")
+            .unwrap()
+            .expect("claimed");
+        assert_eq!(running.id, first.id);
+        assert!(
+            database
+                .enqueue_exclusive_job("tournament", "t3", &payload, None)
+                .unwrap()
+                .is_none(),
+            "running"
+        );
+        database.fail_job(first.id, "boom").unwrap();
+        let next = database
+            .enqueue_exclusive_job("tournament", "t4", &payload, Some(user))
+            .unwrap()
+            .expect("the previous run ended");
+        assert_eq!(next.status, "queued");
+    }
+
+    #[test]
     fn claims_are_first_in_first_out_and_running_jobs_survive_a_restart() {
         let (database, user) = queue_fixture();
         let payload = serde_json::json!({});
         let first = database
-            .enqueue_job("analysis", None, "a", &payload, user)
+            .enqueue_job("analysis", None, "a", &payload, Some(user))
             .unwrap();
         let second = database
-            .enqueue_job("analysis", None, "b", &payload, user)
+            .enqueue_job("analysis", None, "b", &payload, Some(user))
             .unwrap();
-        let claimed = database.claim_next_job().unwrap().expect("claimed");
+        let claimed = database
+            .claim_next_job("analysis")
+            .unwrap()
+            .expect("claimed");
         assert_eq!(claimed.id, first.id);
         assert_eq!(claimed.status, "running");
         assert_eq!(
-            database.claim_next_job().unwrap().expect("claimed").id,
+            database
+                .claim_next_job("analysis")
+                .unwrap()
+                .expect("claimed")
+                .id,
             second.id
         );
-        assert!(database.claim_next_job().unwrap().is_none());
+        assert!(database.claim_next_job("analysis").unwrap().is_none());
 
         database.migrate().expect("restart");
         assert_eq!(
-            database.claim_next_job().unwrap().expect("requeued").id,
+            database
+                .claim_next_job("analysis")
+                .unwrap()
+                .expect("requeued")
+                .id,
             first.id
         );
+    }
+
+    #[test]
+    fn admin_grants_apply_to_named_humans_and_survive_migration() {
+        let (database, user) = queue_fixture();
+        let bot = database.ensure_bot("bot-x", "X", 1500).unwrap();
+        assert!(!database.is_admin(user).unwrap());
+        let granted = database
+            .grant_admins(&["queuer".to_owned(), "bot-x".to_owned(), "nobody".to_owned()])
+            .unwrap();
+        assert_eq!(granted, 1, "bots and unknown names are skipped");
+        assert!(database.is_admin(user).unwrap());
+        assert!(!database.is_admin(bot.id).unwrap());
+        database.migrate().expect("migration is idempotent");
+        assert!(database.is_admin(user).unwrap());
     }
 
     #[test]

@@ -100,34 +100,12 @@ export function renderGame(): void {
   const review = finished ? shownReview() : null;
   const reviewed: ReviewSources = review ? reviewBySource(review) : new Map();
   const presentTime = currentPresentTime(game);
-  const maxTime = Math.max(
-    presentTime,
-    0,
-    ...game.timelines.flatMap((timeline) =>
-      timeline.boards.map((snapshot) => snapshot.time),
-    ),
-  );
   const { highlights, arrows } = movementVisuals(game);
   const grid = element("#timeline-grid");
   const targets = state.selected
     ? legalTargets(state.selected).map((move) => move.to)
     : [];
-  const timelines = [...game.timelines].sort(
-    (left, right) => left.row - right.row || left.id - right.id,
-  );
-  grid.replaceChildren(
-    ...timelines.map((timeline) =>
-      renderTimeline(
-        game,
-        timeline,
-        maxTime,
-        presentTime,
-        targets,
-        highlights,
-        reviewed,
-      ),
-    ),
-  );
+  drawTimelines(grid, game, presentTime, targets, highlights, reviewed, true);
   const ratings = new Map(
     (review?.actions ?? []).map((analysed, index) => [
       analysed.sequence,
@@ -156,6 +134,60 @@ export function renderGame(): void {
   });
 }
 
+/** Fills `grid` with one row per timeline, ordered as the server lays them out. */
+function drawTimelines(
+  grid: HTMLElement,
+  game: GameView,
+  presentTime: number,
+  targets: Position[],
+  highlights: HighlightMap,
+  reviewed: ReviewSources,
+  interactive: boolean,
+): void {
+  const maxTime = Math.max(
+    presentTime,
+    0,
+    ...game.timelines.flatMap((timeline) =>
+      timeline.boards.map((snapshot) => snapshot.time),
+    ),
+  );
+  const timelines = [...game.timelines].sort(
+    (left, right) => left.row - right.row || left.id - right.id,
+  );
+  grid.replaceChildren(
+    ...timelines.map((timeline) =>
+      renderTimeline(
+        game,
+        timeline,
+        maxTime,
+        presentTime,
+        targets,
+        highlights,
+        reviewed,
+        interactive,
+      ),
+    ),
+  );
+}
+
+/**
+ * Draws a game's boards into `grid` to look at only: squares can't be picked
+ * and no review is shown. Used for the game captured with a bug report.
+ */
+export function renderStaticBoards(grid: HTMLElement, game: GameView): void {
+  const { highlights, arrows } = movementVisuals(game);
+  drawTimelines(
+    grid,
+    game,
+    currentPresentTime(game),
+    [],
+    highlights,
+    new Map(),
+    false,
+  );
+  requestAnimationFrame(() => renderMoveArrows(grid, arrows));
+}
+
 export function renderTimeline(
   game: GameView,
   timeline: Timeline,
@@ -164,6 +196,7 @@ export function renderTimeline(
   targets: Position[],
   highlights: HighlightMap,
   reviewed: ReviewSources,
+  interactive = true,
 ): HTMLElement {
   const row = document.createElement("div");
   row.className = "timeline-row";
@@ -188,6 +221,7 @@ export function renderTimeline(
       targets,
       highlights,
       reviewed,
+      interactive,
     );
     board.style.gridColumn = String(snapshot.time + 1);
     row.append(board);
@@ -203,6 +237,7 @@ export function renderBoard(
   targets: Position[],
   highlights: HighlightMap,
   reviewed: ReviewSources,
+  interactive = true,
 ): HTMLElement {
   const card = document.createElement("article");
   card.className = "board-card";
@@ -232,7 +267,11 @@ export function renderBoard(
         square.textContent = pieceGlyph(piece);
         square.dataset.pieceColor = piece.color;
       }
-      if (state.selected && samePosition(state.selected, position))
+      if (
+        interactive &&
+        state.selected &&
+        samePosition(state.selected, position)
+      )
         square.classList.add("is-selected");
       if (targets.some((target) => samePosition(target, position)))
         square.classList.add("is-target");
@@ -252,7 +291,8 @@ export function renderBoard(
         );
         square.ariaLabel = `${square.ariaLabel}, ${rating.analysed.category} move`;
       }
-      square.onclick = () => chooseSquare(position);
+      if (interactive) square.onclick = () => chooseSquare(position);
+      else square.tabIndex = -1;
       board.append(square);
     }
   }

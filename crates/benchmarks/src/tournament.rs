@@ -224,7 +224,7 @@ impl Bot {
         })
     }
 
-    /// Canonical short name, so `blueshift` and `blueshift-80k` are the same player.
+    /// Canonical short name, so `blueshift` and `blueshift-1000k` are the same player.
     fn key(self) -> String {
         match self {
             Self::Fissure => "fissure".to_owned(),
@@ -1034,7 +1034,7 @@ fn anchors_for(players: &[Bot], explicit: &HashMap<String, f64>) -> Vec<Option<f
         .collect()
 }
 
-/// Removes repeated players (`blueshift` and `blueshift-80k` are one bot), keeping order.
+/// Removes repeated players (`blueshift` and `blueshift-1000k` are one bot), keeping order.
 fn dedupe(players: impl IntoIterator<Item = Bot>) -> Vec<Bot> {
     let mut seen = Vec::new();
     for bot in players {
@@ -1484,7 +1484,6 @@ mod tests {
 
     #[test]
     fn bots_parse_to_canonical_keys() {
-        assert_eq!(Bot::parse("blueshift").unwrap().key(), "blueshift-80k");
         assert_eq!(Bot::parse("blueshift-2500").unwrap(), Bot::Blueshift(2_500));
         assert_eq!(
             Bot::parse("sf-1600").unwrap().calibrated_elo(),
@@ -1501,7 +1500,11 @@ mod tests {
             assert!(Bot::parse(bad).is_err(), "{bad}");
         }
         assert_eq!(
-            dedupe([Bot::parse("blueshift").unwrap(), Bot::Blueshift(80_000)]).len(),
+            dedupe([
+                Bot::parse("blueshift").unwrap(),
+                Bot::Blueshift(BlueshiftConfig::default().max_nodes)
+            ])
+            .len(),
             1
         );
     }

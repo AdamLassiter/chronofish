@@ -9,6 +9,93 @@
     <link rel="stylesheet" href="/assets/styles.css" />
   </head>
   <body>
+    <svg class="icon-sprite" aria-hidden="true">
+      <symbol id="i-back" viewBox="0 0 24 24">
+        <path d="M19 12H5" />
+        <path d="m12 19-7-7 7-7" />
+      </symbol>
+      <symbol id="i-undo" viewBox="0 0 24 24">
+        <path d="M9 14 4 9l5-5" />
+        <path d="M4 9h11a5 5 0 0 1 0 10h-3" />
+      </symbol>
+      <symbol id="i-submit" viewBox="0 0 24 24">
+        <path d="M20 6 9 17l-5-5" />
+      </symbol>
+      <symbol id="i-bot" viewBox="0 0 24 24">
+        <rect x="4" y="8" width="16" height="12" rx="2" />
+        <path d="M12 4v4" />
+        <path d="M9 13v1" />
+        <path d="M15 13v1" />
+        <path d="M9 17h6" />
+      </symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24">
+        <path d="M3 12a9 9 0 0 1 15-6.7L21 8" />
+        <path d="M21 3v5h-5" />
+        <path d="M21 12a9 9 0 0 1-15 6.7L3 16" />
+        <path d="M3 21v-5h5" />
+      </symbol>
+      <symbol id="i-bug" viewBox="0 0 24 24">
+        <rect x="8" y="6" width="8" height="14" rx="4" />
+        <path d="M12 11v9" />
+        <path d="M4 13h4" />
+        <path d="M16 13h4" />
+        <path d="m5 7 3 2" />
+        <path d="m19 7-3 2" />
+        <path d="m5 19 3-2" />
+        <path d="m19 19-3-2" />
+        <path d="M10 6a2 2 0 0 1 4 0" />
+      </symbol>
+      <symbol id="i-flag" viewBox="0 0 24 24">
+        <path d="M5 21V4" />
+        <path d="M5 4h13l-3 4 3 4H5" />
+      </symbol>
+      <symbol id="i-analyse" viewBox="0 0 24 24">
+        <circle cx="11" cy="11" r="7" />
+        <path d="m20 20-4-4" />
+        <path d="m8 12 2-2 2 2 2-3" />
+      </symbol>
+      <symbol id="i-history" viewBox="0 0 24 24">
+        <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+        <path d="M3 3v5h5" />
+        <path d="M12 7v5l3 2" />
+      </symbol>
+      <symbol id="i-help" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6" />
+        <path d="M12 17h.01" />
+      </symbol>
+      <symbol id="i-admin" viewBox="0 0 24 24">
+        <path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z" />
+      </symbol>
+      <symbol id="i-logout" viewBox="0 0 24 24">
+        <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+        <path d="m16 17 5-5-5-5" />
+        <path d="M21 12H9" />
+      </symbol>
+      <symbol id="i-trophy" viewBox="0 0 24 24">
+        <path d="M8 4h8v5a4 4 0 0 1-8 0z" />
+        <path d="M8 6H5a3 3 0 0 0 3 4" />
+        <path d="M16 6h3a3 3 0 0 1-3 4" />
+        <path d="M12 13v4" />
+        <path d="M8 21h8" />
+        <path d="M10 17h4v4h-4z" />
+      </symbol>
+      <symbol id="i-boards" viewBox="0 0 24 24">
+        <rect x="3" y="3" width="7" height="7" rx="1" />
+        <rect x="14" y="3" width="7" height="7" rx="1" />
+        <rect x="3" y="14" width="7" height="7" rx="1" />
+        <rect x="14" y="14" width="7" height="7" rx="1" />
+      </symbol>
+      <symbol id="i-download" viewBox="0 0 24 24">
+        <path d="M12 4v11" />
+        <path d="m7 10 5 5 5-5" />
+        <path d="M5 20h14" />
+      </symbol>
+      <symbol id="i-resolve" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="m8 12 3 3 5-6" />
+      </symbol>
+    </svg>
     <header class="masthead">
       <div>
         <p class="eyebrow">Chess across time and timelines</p>
@@ -100,27 +187,202 @@
         </div>
       </section>
 
+      <section id="admin-view" hidden>
+        <div class="panel admin-header">
+          <button
+            id="admin-back"
+            class="icon-button"
+            type="button"
+            title="Back to the lobby"
+          >
+            <svg class="icon" aria-hidden="true"><use href="#i-back"></use></svg
+            ><span class="label">Lobby</span>
+          </button>
+          <h2>Administration</h2>
+          <div
+            class="tabs admin-tabs"
+            role="tablist"
+            aria-label="Administration"
+          >
+            <button
+              id="admin-tab-queue"
+              type="button"
+              role="tab"
+              data-admin-tab="queue"
+              aria-controls="admin-queue"
+            >
+              Queue
+            </button>
+            <button
+              id="admin-tab-bugs"
+              type="button"
+              role="tab"
+              data-admin-tab="bugs"
+              aria-controls="admin-bugs"
+            >
+              Bug reports
+            </button>
+          </div>
+        </div>
+        <article
+          id="admin-queue"
+          class="panel"
+          role="tabpanel"
+          aria-labelledby="admin-tab-queue"
+        >
+          <div class="admin-actions">
+            <h3>Queued tasks</h3>
+            <button
+              id="admin-start-tournament"
+              class="icon-button"
+              type="button"
+              title="Start tournament now"
+            >
+              <svg class="icon" aria-hidden="true">
+                <use href="#i-trophy"></use></svg
+              ><span class="label">Start tournament now</span>
+            </button>
+            <button
+              id="admin-refresh-queue"
+              class="icon-button"
+              type="button"
+              title="Refresh"
+            >
+              <svg class="icon" aria-hidden="true">
+                <use href="#i-refresh"></use></svg
+              ><span class="label">Refresh</span>
+            </button>
+          </div>
+          <p id="admin-queue-notice" class="notice" role="status"></p>
+          <div class="table-scroll">
+            <table class="admin-table">
+              <thead>
+                <tr>
+                  <th scope="col">#</th>
+                  <th scope="col">Task</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Progress</th>
+                  <th scope="col">Requested</th>
+                  <th scope="col">Started</th>
+                  <th scope="col">Finished</th>
+                </tr>
+              </thead>
+              <tbody id="admin-jobs"></tbody>
+            </table>
+          </div>
+        </article>
+        <article
+          id="admin-bugs"
+          class="panel"
+          role="tabpanel"
+          aria-labelledby="admin-tab-bugs"
+          hidden
+        >
+          <div class="admin-actions">
+            <h3>Unresolved bug reports</h3>
+            <button
+              id="admin-refresh-bugs"
+              class="icon-button"
+              type="button"
+              title="Refresh"
+            >
+              <svg class="icon" aria-hidden="true">
+                <use href="#i-refresh"></use></svg
+              ><span class="label">Refresh</span>
+            </button>
+          </div>
+          <p id="admin-bugs-notice" class="notice" role="status"></p>
+          <div id="admin-bug-list" class="admin-bug-list"></div>
+        </article>
+      </section>
+
       <section id="game-view" hidden>
         <div class="game-toolbar panel">
-          <button id="back-to-lobby" type="button">← Lobby</button>
+          <button
+            id="back-to-lobby"
+            class="icon-button"
+            type="button"
+            title="Back to the lobby"
+          >
+            <svg class="icon" aria-hidden="true"><use href="#i-back"></use></svg
+            ><span class="label">Lobby</span>
+          </button>
           <div class="game-heading">
             <strong id="game-title"></strong><span id="game-status"></span>
             <p id="game-notice" class="notice" role="status"></p>
           </div>
           <div class="toolbar-actions">
-            <button id="undo-staged-move" type="button">Undo move</button>
-            <button id="submit-turn" type="button">Submit turn</button>
-            <button id="retry-ai" type="button">Retry AI move</button>
-            <button id="refresh-game" type="button">Refresh</button>
-            <button id="raise-bug" type="button">Raise a bug</button>
-            <button id="abandon-game" type="button">Abandon game</button>
+            <button
+              id="undo-staged-move"
+              class="icon-button"
+              type="button"
+              title="Undo move"
+            >
+              <svg class="icon" aria-hidden="true">
+                <use href="#i-undo"></use></svg
+              ><span class="label">Undo move</span>
+            </button>
+            <button
+              id="submit-turn"
+              class="icon-button"
+              type="button"
+              title="Submit turn"
+            >
+              <svg class="icon" aria-hidden="true">
+                <use href="#i-submit"></use></svg
+              ><span class="label">Submit turn</span>
+            </button>
+            <button
+              id="retry-ai"
+              class="icon-button"
+              type="button"
+              title="Retry AI move"
+            >
+              <svg class="icon" aria-hidden="true">
+                <use href="#i-bot"></use></svg
+              ><span class="label">Retry AI move</span>
+            </button>
+            <button
+              id="refresh-game"
+              class="icon-button"
+              type="button"
+              title="Refresh"
+            >
+              <svg class="icon" aria-hidden="true">
+                <use href="#i-refresh"></use></svg
+              ><span class="label">Refresh</span>
+            </button>
+            <button
+              id="raise-bug"
+              class="icon-button"
+              type="button"
+              title="Raise a bug"
+            >
+              <svg class="icon" aria-hidden="true">
+                <use href="#i-bug"></use></svg
+              ><span class="label">Raise a bug</span>
+            </button>
+            <button
+              id="abandon-game"
+              class="icon-button"
+              type="button"
+              title="Abandon game"
+            >
+              <svg class="icon" aria-hidden="true">
+                <use href="#i-flag"></use></svg
+              ><span class="label">Abandon game</span>
+            </button>
             <button
               id="analyse-game"
+              class="icon-button"
               type="button"
               aria-controls="analysis-dialog"
               disabled
+              title="Analyse"
             >
-              Analyse
+              <svg class="icon" aria-hidden="true">
+                <use href="#i-analyse"></use></svg
+              ><span class="label">Analyse</span>
             </button>
             <select
               id="review-select"
@@ -129,14 +391,26 @@
             ></select>
             <button
               id="toggle-history"
+              class="icon-button"
               type="button"
               aria-controls="history-drawer"
               aria-expanded="false"
+              title="History"
             >
-              History
+              <svg class="icon" aria-hidden="true">
+                <use href="#i-history"></use></svg
+              ><span class="label">History</span>
             </button>
-            <button id="open-help" type="button" aria-controls="help-dialog">
-              Help
+            <button
+              id="open-help"
+              class="icon-button"
+              type="button"
+              aria-controls="help-dialog"
+              title="Help"
+            >
+              <svg class="icon" aria-hidden="true">
+                <use href="#i-help"></use></svg
+              ><span class="label">Help</span>
             </button>
           </div>
         </div>
@@ -304,6 +578,33 @@
           <button class="primary" type="submit">Submit bug report</button>
         </div>
       </form>
+    </dialog>
+    <dialog
+      id="bug-boards-dialog"
+      class="app-dialog bug-boards-dialog"
+      aria-labelledby="bug-boards-title"
+    >
+      <div class="dialog-heading">
+        <div>
+          <p class="eyebrow">Game state when reported</p>
+          <h2 id="bug-boards-title">Boards</h2>
+        </div>
+        <button
+          id="close-bug-boards"
+          class="dialog-close"
+          type="button"
+          aria-label="Close the boards"
+        >
+          ×
+        </button>
+      </div>
+      <p id="bug-boards-status" class="notice" role="status"></p>
+      <section
+        class="multiverse bug-boards"
+        aria-label="Boards when the bug was reported"
+      >
+        <div id="bug-boards-grid" class="timeline-grid"></div>
+      </section>
     </dialog>
     <script type="module" src="/assets/app.js"></script>
   </body>

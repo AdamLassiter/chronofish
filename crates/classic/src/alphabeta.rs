@@ -30,7 +30,7 @@ pub struct BlueshiftConfig {
 impl Default for BlueshiftConfig {
     fn default() -> Self {
         Self {
-            max_nodes: 80_000,
+            max_nodes: BlueshiftLevel::Hard.max_nodes(),
             max_depth: 8,
             quiescence_depth: 4,
             time_limit: None,
@@ -62,27 +62,37 @@ fn key(game: &Game) -> TableKey {
 /// Difficulty presets: the same engine with a smaller or larger node budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlueshiftLevel {
+    /// A search small enough for debug-build tests; not offered as an opponent.
+    Tiny,
     Easy,
     Medium,
     Hard,
+    /// Ten times Hard's budget, played as Deepest Blueshift.
+    Max,
 }
 
 impl BlueshiftLevel {
-    pub const ALL: [Self; 3] = [Self::Easy, Self::Medium, Self::Hard];
+    pub const ALL: [Self; 5] = [Self::Tiny, Self::Easy, Self::Medium, Self::Hard, Self::Max];
 
     /// Node budget per decision. Hard is the default configuration.
     #[must_use]
     pub const fn max_nodes(self) -> usize {
         match self {
+            Self::Tiny => 300,
             Self::Easy => 10_000,
             Self::Medium => 100_000,
             Self::Hard => 1_000_000,
+            Self::Max => 10_000_000,
         }
     }
 
     #[must_use]
     pub const fn profile(self) -> AiProfile {
         match self {
+            Self::Tiny => AiProfile {
+                username: "bot-deep-blueshift-tiny",
+                display_name: "Deep Blueshift (tiny)",
+            },
             Self::Easy => AiProfile {
                 username: "bot-deep-blueshift-easy",
                 display_name: "Deep Blueshift (easy)",
@@ -94,6 +104,10 @@ impl BlueshiftLevel {
             Self::Hard => AiProfile {
                 username: "bot-deep-blueshift",
                 display_name: "Deep Blueshift",
+            },
+            Self::Max => AiProfile {
+                username: "bot-deepest-blueshift",
+                display_name: "Deepest Blueshift (max)",
             },
         }
     }

@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chronofish_core::{AiPlayer, GameView, Move, PlayerAction, Ruleset, Side};
+use chronofish_core::{AiPlayer, Game, GameView, Move, PlayerAction, Ruleset, Side};
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,12 +21,24 @@ use crate::db::{BugReport, Database, GameSummary, Job, MoveRecord, StoredGame, U
 use crate::jobs::JobSignal;
 use crate::web;
 
-type BotMap = HashMap<i64, Box<dyn AiPlayer>>;
+/// A loaded bot. Its capabilities are read once at startup, so listing and challenging
+/// bots never waits on one that is busy choosing a move.
+pub(crate) struct BotEntry {
+    pub supported_rulesets: Vec<Ruleset>,
+    pub reference_rules: bool,
+    /// Held only while this bot chooses an action. Bots keep search state between
+    /// calls, so one bot thinks about one position at a time; different bots run in
+    /// parallel.
+    pub player: Mutex<Box<dyn AiPlayer>>,
+}
+
+/// Loaded bots by account id. Fixed after startup, so it needs no lock of its own.
+type BotMap = HashMap<i64, BotEntry>;
 
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) database: Database,
-    bots: Arc<Mutex<BotMap>>,
+    pub(crate) bots: Arc<BotMap>,
     bug_admin_token: Option<String>,
     /// Latest evaluation per game. Held while searching, so one search runs at a time.
     evaluations: Arc<Mutex<HashMap<i64, Evaluation>>>,
@@ -80,7 +92,26 @@ struct LoginBody {
 #[serde(rename_all = "camelCase")]
 struct SessionResponse {
     token: String,
+    user: Me,
+}
+
+/// The signed-in account. Only its owner learns whether it is an administrator.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Me {
+    #[serde(flatten)]
     user: UserRecord,
+    is_admin: bool,
+}
+
+fn me_for(state: &AppState, user: UserRecord) -> Result<Me, ApiError> {
+    Ok(Me {
+        is_admin: state
+            .database
+            .is_admin(user.id)
+            .map_err(ApiError::internal)?,
+        user,
+    })
 }
 
 #[derive(Deserialize)]
@@ -173,11 +204,26 @@ impl AppState {
                 profile.display_name,
                 crate::seed_rating(profile.username),
             )?;
-            bots.insert(user.id, player);
+            let supported_rulesets = [
+                Ruleset::Standard,
+                Ruleset::Multiverse,
+                Ruleset::MultiverseVariant,
+            ]
+            .into_iter()
+            .filter(|&ruleset| player.supports_ruleset(ruleset))
+            .collect();
+            bots.insert(
+                user.id,
+                BotEntry {
+                    supported_rulesets,
+                    reference_rules: player.requires_reference_rules(),
+                    player: Mutex::new(player),
+                },
+            );
         }
         Ok(Self {
             database,
-            bots: Arc::new(Mutex::new(bots)),
+            bots: Arc::new(bots),
             evaluations: Arc::new(Mutex::new(HashMap::new())),
             analysis_engines: Arc::new(Vec::new()),
             jobs: JobSignal::default(),
@@ -193,10 +239,24 @@ impl AppState {
         self
     }
 
-    /// Starts the background thread that runs queued jobs such as engine analyses.
-    #[must_use]
-    pub fn spawn_job_worker(&self) -> std::thread::JoinHandle<()> {
-        crate::jobs::spawn_worker(self.clone())
+    /// Starts the background threads that run queued jobs (engine analyses and bot
+    /// tournaments), and the scheduler that queues a bot tournament every night.
+    ///
+    /// `CHRONOFISH_TOURNAMENT_HOUR` sets the hour (UTC, default 4);
+    /// `CHRONOFISH_TOURNAMENT=off` turns the nightly tournament off.
+    pub fn spawn_background_work(&self) {
+        let _ = crate::jobs::spawn_worker(self.clone(), crate::jobs::ANALYSIS);
+        let _ = crate::jobs::spawn_worker(self.clone(), crate::jobs::TOURNAMENT);
+        if std::env::var("CHRONOFISH_TOURNAMENT").is_ok_and(|value| value == "off") {
+            tracing::info!("nightly bot tournament is off");
+            return;
+        }
+        let hour = std::env::var("CHRONOFISH_TOURNAMENT_HOUR")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|hour| *hour < 24)
+            .unwrap_or(4);
+        let _ = crate::jobs::spawn_tournament_scheduler(self.clone(), hour);
     }
 
     #[cfg(test)]
@@ -236,6 +296,9 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/games/{id}/bugs", post(create_bug_report))
         .route("/api/admin/bugs", get(unresolved_bug_reports))
         .route("/api/admin/bugs/{id}/close", post(close_bug_report))
+        .route("/api/admin/bugs/{id}/boards", get(bug_report_boards))
+        .route("/api/admin/tournament", post(start_tournament))
+        .route("/api/admin/jobs", get(admin_jobs))
         .fallback(web::not_found)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -305,7 +368,10 @@ fn create_session(state: &AppState, user: UserRecord) -> Result<Json<SessionResp
         .database
         .create_session(user.id, &token)
         .map_err(ApiError::internal)?;
-    Ok(Json(SessionResponse { token, user }))
+    Ok(Json(SessionResponse {
+        token,
+        user: me_for(state, user)?,
+    }))
 }
 
 async fn logout(
@@ -320,11 +386,9 @@ async fn logout(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn me(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<UserRecord>, ApiError> {
-    Ok(Json(authenticated_user(&state, &headers)?))
+async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Me>, ApiError> {
+    let user = authenticated_user(&state, &headers)?;
+    Ok(Json(me_for(&state, user)?))
 }
 
 #[derive(Serialize)]
@@ -340,7 +404,7 @@ struct LobbyUser {
 
 async fn users(State(state): State<AppState>) -> Result<Json<Vec<LobbyUser>>, ApiError> {
     let users = state.database.leaderboard().map_err(ApiError::internal)?;
-    let bots = state.bots.lock().map_err(ApiError::internal)?;
+    let bots = &state.bots;
     Ok(Json(
         users
             .into_iter()
@@ -348,21 +412,11 @@ async fn users(State(state): State<AppState>) -> Result<Json<Vec<LobbyUser>>, Ap
                 // A bot account that no longer has a player keeps its history and
                 // rating but supports no ruleset, so it cannot be challenged.
                 let supported_rulesets = user.is_bot.then(|| {
-                    bots.get(&user.id).map_or_else(Vec::new, |bot| {
-                        [
-                            Ruleset::Standard,
-                            Ruleset::Multiverse,
-                            Ruleset::MultiverseVariant,
-                        ]
-                        .into_iter()
-                        .filter(|&ruleset| bot.supports_ruleset(ruleset))
-                        .collect()
-                    })
+                    bots.get(&user.id)
+                        .map_or_else(Vec::new, |bot| bot.supported_rulesets.clone())
                 });
                 LobbyUser {
-                    reference_rules: bots
-                        .get(&user.id)
-                        .is_some_and(|bot| bot.requires_reference_rules()),
+                    reference_rules: bots.get(&user.id).is_some_and(|bot| bot.reference_rules),
                     user,
                     supported_rulesets,
                 }
@@ -417,14 +471,14 @@ async fn create_game(
         }
         let ruleset = parse_ruleset(&body.ruleset)?;
         let reference = if opponent.is_bot {
-            let bots = state.bots.lock().map_err(ApiError::internal)?;
-            let bot = bots
+            let bot = state
+                .bots
                 .get(&opponent.id)
                 .ok_or_else(|| ApiError::bad_request("that bot is unavailable"))?;
-            if !bot.supports_ruleset(ruleset) {
+            if !bot.supported_rulesets.contains(&ruleset) {
                 return Err(ApiError::bad_request("that bot does not play this ruleset"));
             }
-            bot.requires_reference_rules()
+            bot.reference_rules
         } else {
             false
         };
@@ -615,7 +669,7 @@ async fn request_analysis(
                 Some(stored.id),
                 &format!("analysis:{}:{}", stored.id, engine.id),
                 &json!({ "engine": engine.id }),
-                user.id,
+                Some(user.id),
             )
             .map_err(ApiError::internal)?;
         state.jobs.notify();
@@ -865,11 +919,46 @@ async fn create_bug_report(
     ))
 }
 
+/// The most recent queued, running and finished jobs, newest first.
+async fn admin_jobs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<crate::db::JobSummary>>, ApiError> {
+    run_game_work(move || {
+        require_admin(&state, &headers)?;
+        Ok(Json(
+            state
+                .database
+                .recent_jobs(200)
+                .map_err(ApiError::internal)?,
+        ))
+    })
+    .await
+}
+
+/// Queues a bot tournament now, outside the nightly schedule.
+async fn start_tournament(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let admin = require_admin(&state, &headers)?;
+    run_game_work(move || {
+        let day = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(ApiError::internal)?
+            .as_secs()
+            / 86_400;
+        let queued = crate::tournament::enqueue(&state, day, admin).map_err(ApiError::internal)?;
+        Ok(Json(json!({ "queued": queued })))
+    })
+    .await
+}
+
 async fn unresolved_bug_reports(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<BugReport>>, ApiError> {
-    require_bug_admin(&state, &headers)?;
+    require_admin(&state, &headers)?;
     Ok(Json(
         state
             .database
@@ -878,12 +967,33 @@ async fn unresolved_bug_reports(
     ))
 }
 
+/// The boards of the game as it stood when a bug was reported, in the same form the
+/// game page draws, so an administrator can see what the reporter saw.
+async fn bug_report_boards(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_admin(&state, &headers)?;
+    let report = state
+        .database
+        .bug_report(id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("bug report not found"))?;
+    let game: Game = serde_json::from_value(report.game_state).map_err(|error| {
+        ApiError::conflict(format!(
+            "this server version can't read the captured game state: {error}"
+        ))
+    })?;
+    Ok(Json(json!({ "game": GameView::from_game(&game) })))
+}
+
 async fn close_bug_report(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<BugReport>, ApiError> {
-    require_bug_admin(&state, &headers)?;
+    require_admin(&state, &headers)?;
     let report = state
         .database
         .close_bug_report(id)
@@ -905,22 +1015,28 @@ fn validate_bug_description(label: &str, value: &str) -> Result<String, ApiError
     Ok(value.to_owned())
 }
 
-fn require_bug_admin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
-    let configured = state.bug_admin_token.as_deref().ok_or_else(|| {
-        ApiError::service_unavailable("bug report administration is not configured")
-    })?;
-    let supplied = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .filter(|token| !token.is_empty())
-        .ok_or_else(|| ApiError::unauthorized("bug administration token is required"))?;
-    if supplied != configured {
-        return Err(ApiError::unauthorized(
-            "bug administration token is invalid",
-        ));
+/// Allows the configured administration token, or the session of an administrator.
+/// Returns the administrator's account id, or `None` for the token.
+fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<Option<i64>, ApiError> {
+    let supplied = bearer_token(headers)
+        .map_err(|_| ApiError::unauthorized("administrator access is required"))?;
+    if state.bug_admin_token.as_deref() == Some(supplied) {
+        return Ok(None);
     }
-    Ok(())
+    let user = state
+        .database
+        .user_for_session(supplied)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::unauthorized("administrator access is required"))?;
+    if state
+        .database
+        .is_admin(user.id)
+        .map_err(ApiError::internal)?
+    {
+        Ok(Some(user.id))
+    } else {
+        Err(ApiError::forbidden("administrator access is required"))
+    }
 }
 
 fn ensure_current_active(stored: &StoredGame, version: i64) -> Result<(), ApiError> {
@@ -950,14 +1066,16 @@ fn advance_bots(state: &AppState, mut stored: StoredGame) -> Result<StoredGame, 
         if !actor.is_bot {
             break;
         }
-        let action = {
-            let mut bots = state.bots.lock().expect("bot mutex poisoned");
-            let bot = bots
-                .get_mut(&actor.id)
-                .ok_or_else(|| ApiError::internal("bot account has no loaded implementation"))?;
-            bot.choose_action(&stored.game)
-                .map_err(ApiError::internal)?
-        };
+        let bot = state
+            .bots
+            .get(&actor.id)
+            .ok_or_else(|| ApiError::internal("bot account has no loaded implementation"))?;
+        let action = bot
+            .player
+            .lock()
+            .map_err(|_| ApiError::internal("bot mutex poisoned"))?
+            .choose_action(&stored.game)
+            .map_err(ApiError::internal)?;
         stored
             .game
             .apply_action(action.action)
@@ -1138,10 +1256,6 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, message)
     }
 
-    fn service_unavailable(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::SERVICE_UNAVAILABLE, message)
-    }
-
     fn internal(error: impl Display) -> Self {
         tracing::error!(%error, "request failed");
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
@@ -1187,6 +1301,55 @@ mod tests {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "no legal action".to_owned())?;
+            Ok(AiDecision {
+                action,
+                principal_variation: Vec::new(),
+                root_value: None,
+            })
+        }
+    }
+
+    /// A bot that, once armed, stops mid-move until the test releases it.
+    struct GateBot(Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>);
+
+    impl GateBot {
+        /// Waits until the bot is stuck choosing a move.
+        fn wait_until_thinking(gate: &(Mutex<(bool, bool)>, std::sync::Condvar)) {
+            let (state, condvar) = gate;
+            let guard = state.lock().unwrap();
+            let (_guard, timeout) = condvar
+                .wait_timeout_while(
+                    guard,
+                    std::time::Duration::from_secs(10),
+                    |(thinking, _)| !*thinking,
+                )
+                .unwrap();
+            assert!(!timeout.timed_out(), "the gate bot never started thinking");
+        }
+
+        fn release(gate: &(Mutex<(bool, bool)>, std::sync::Condvar)) {
+            gate.0.lock().unwrap().1 = true;
+            gate.1.notify_all();
+        }
+    }
+
+    impl AiPlayer for GateBot {
+        fn profile(&self) -> AiProfile {
+            AiProfile {
+                username: "bot-gate",
+                display_name: "Gate Bot",
+            }
+        }
+
+        fn choose_action(&mut self, game: &Game) -> Result<AiDecision, String> {
+            let (state, condvar) = &*self.0;
+            let mut guard = state.lock().unwrap();
+            guard.0 = true;
+            condvar.notify_all();
+            let _released = condvar
+                .wait_while(guard, |(_, released)| !*released)
+                .unwrap();
+            let action = game.legal_actions()[0];
             Ok(AiDecision {
                 action,
                 principal_variation: Vec::new(),
@@ -1380,6 +1543,139 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(stale_response["error"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_thinking_bot_does_not_block_other_bots_or_the_lobby() {
+        let gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+        let state = AppState::new(
+            Database::in_memory().expect("database"),
+            vec![
+                Box::new(GateBot(gate.clone())),
+                Box::new(BobbyFissureBot::default()),
+            ],
+        )
+        .expect("state");
+        let app = router(state);
+        let (_, session) = request(
+            &app,
+            "POST",
+            "/api/auth/register",
+            None,
+            Some(json!({ "username": "waiter", "password": "waiting-password" })),
+        )
+        .await;
+        let token = session["token"].as_str().expect("token").to_owned();
+
+        // Playing Black, the gate bot moves first and stays stuck mid-move.
+        let stuck = tokio::spawn({
+            let app = app.clone();
+            let token = token.clone();
+            async move {
+                request(
+                    &app,
+                    "POST",
+                    "/api/games",
+                    Some(&token),
+                    Some(json!({"opponent": "bot-gate", "ruleset": "standard", "playAs": "black"})),
+                )
+                .await
+            }
+        });
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || GateBot::wait_until_thinking(&gate)
+        })
+        .await
+        .unwrap();
+
+        let limit = std::time::Duration::from_secs(10);
+        let (status, users) = tokio::time::timeout(
+            limit,
+            request(&app, "GET", "/api/users", Some(&token), None),
+        )
+        .await
+        .expect("the lobby answers while a bot thinks");
+        assert_eq!(status, StatusCode::OK);
+        let gate_user = users
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|user| user["username"] == "bot-gate")
+            .expect("gate bot listed");
+        assert_eq!(
+            gate_user["supportedRulesets"],
+            json!(["standard", "multiverse", "multiverse-variant"])
+        );
+        let (status, other) = tokio::time::timeout(
+            limit,
+            request(
+                &app,
+                "POST",
+                "/api/games",
+                Some(&token),
+                Some(json!({"opponent": "bot-bobby-fissure", "ruleset": "standard", "playAs": "black"})),
+            ),
+        )
+        .await
+        .expect("another bot moves while the first thinks");
+        assert_eq!(status, StatusCode::OK, "{other}");
+        assert_eq!(other["game"]["turn"], "black", "Bobby Fissure has replied");
+
+        GateBot::release(&gate);
+        let (status, released) = tokio::time::timeout(limit, stuck)
+            .await
+            .expect("the gate bot finishes once released")
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{released}");
+        assert_eq!(released["game"]["turn"], "black");
+    }
+
+    #[tokio::test]
+    async fn administrators_see_the_job_queue_and_bug_reports() {
+        let database = Database::in_memory().expect("database");
+        let state = AppState::new(database.clone(), vec![]).expect("state");
+        let app = router(state);
+        let mut tokens = Vec::new();
+        for username in ["admin-user", "plain-user"] {
+            let (_, session) = request(
+                &app,
+                "POST",
+                "/api/auth/register",
+                None,
+                Some(json!({ "username": username, "password": "admin-password" })),
+            )
+            .await;
+            assert_eq!(session["user"]["isAdmin"], false);
+            tokens.push(session["token"].as_str().expect("token").to_owned());
+        }
+        database.grant_admins(&["admin-user".to_owned()]).unwrap();
+        let (admin, plain) = (tokens[0].as_str(), tokens[1].as_str());
+
+        let (_, me) = request(&app, "GET", "/api/me", Some(admin), None).await;
+        assert_eq!(me["isAdmin"], true);
+        assert_eq!(me["username"], "admin-user");
+        let (_, leaders) = request(&app, "GET", "/api/leaderboard", None, None).await;
+        assert!(
+            leaders[0].get("isAdmin").is_none(),
+            "other players can't see who the administrators are"
+        );
+
+        for path in ["/api/admin/jobs", "/api/admin/bugs"] {
+            let (status, _) = request(&app, "GET", path, None, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+            let (status, _) = request(&app, "GET", path, Some(plain), None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+            let (status, body) = request(&app, "GET", path, Some(admin), None).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(body, json!([]), "{path}");
+        }
+        let (status, _) = request(&app, "POST", "/api/admin/tournament", Some(admin), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, jobs) = request(&app, "GET", "/api/admin/jobs", Some(admin), None).await;
+        assert_eq!(jobs[0]["kind"], "tournament");
+        assert_eq!(jobs[0]["status"], "queued");
+        assert_eq!(jobs[0]["requestedBy"], "admin-user");
     }
 
     #[tokio::test]
@@ -1749,9 +2045,7 @@ mod tests {
             id: "deep-blueshift",
             name: "Deep Blueshift",
             rulesets: &[Ruleset::Standard],
-            build: Arc::new(|_| {
-                Box::new(DeepBlueshift::level(BlueshiftLevel::Easy).with_max_nodes(300))
-            }),
+            build: Arc::new(|_| Box::new(DeepBlueshift::level(BlueshiftLevel::Tiny))),
         }]);
         let app = router(state.clone());
         let (_, session) = request(
@@ -1837,8 +2131,8 @@ mod tests {
         let (_, games) = request(&app, "GET", "/api/games", Some(token), None).await;
         assert_eq!(games[0]["analysisStatus"], "queued");
 
-        assert!(crate::jobs::run_next(&state));
-        assert!(!crate::jobs::run_next(&state));
+        assert!(crate::jobs::run_next(&state, crate::jobs::ANALYSIS));
+        assert!(!crate::jobs::run_next(&state, crate::jobs::ANALYSIS));
         let (_, done) = request(&app, "GET", &analyses, Some(token), None).await;
         let review = &done["analyses"][0];
         assert_eq!(review["status"], "done", "{review}");
@@ -1930,6 +2224,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn bug_reports_capture_the_game_and_require_admin_token_to_manage() {
         let state = AppState::new(
             Database::in_memory().expect("database"),
@@ -2010,6 +2305,32 @@ mod tests {
             assert_bug_report_capture(&unresolved[0], game_id, version, &played),
             report_id
         );
+
+        let boards_path = format!("/api/admin/bugs/{report_id}/boards");
+        let (status, _) = request(&app, "GET", &boards_path, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, boards) = request(
+            &app,
+            "GET",
+            &boards_path,
+            Some("test-bug-admin-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{boards}");
+        assert_eq!(
+            boards["game"], played["game"],
+            "the boards are the game as the reporter saw it"
+        );
+        let (status, _) = request(
+            &app,
+            "GET",
+            "/api/admin/bugs/9999/boards",
+            Some("test-bug-admin-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
 
         let (status, closed) = request(
             &app,

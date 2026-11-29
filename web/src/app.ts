@@ -7,6 +7,14 @@ import {
   undoStagedMove,
 } from "./actions.js";
 import {
+  isAdmin,
+  loadBugReports,
+  loadJobs,
+  openAdmin,
+  selectAdminTab,
+  startTournament,
+} from "./admin.js";
+import {
   chooseReview,
   focusReview,
   openAnalysisDialog,
@@ -117,6 +125,27 @@ element<HTMLButtonElement>("#back-to-lobby").onclick = () => {
   void loadLobby();
 };
 
+element<HTMLButtonElement>("#admin-back").onclick = () => {
+  history.replaceState(null, "", location.pathname);
+  void loadLobby();
+};
+
+document
+  .querySelectorAll<HTMLButtonElement>("[data-admin-tab]")
+  .forEach((button) => {
+    button.onclick = () =>
+      selectAdminTab(button.dataset.adminTab === "bugs" ? "bugs" : "queue");
+  });
+
+element<HTMLButtonElement>("#admin-refresh-queue").onclick = () =>
+  void loadJobs();
+
+element<HTMLButtonElement>("#admin-start-tournament").onclick = () =>
+  void startTournament();
+
+element<HTMLButtonElement>("#admin-refresh-bugs").onclick = () =>
+  void loadBugReports();
+
 element<HTMLButtonElement>("#refresh-game").onclick = () =>
   void openGame(currentGame().summary.id);
 
@@ -186,6 +215,9 @@ element<HTMLButtonElement>("#close-help").onclick = () =>
 
 element<HTMLButtonElement>("#cancel-bug-report").onclick = closeBugReport;
 
+element<HTMLButtonElement>("#close-bug-boards").onclick = () =>
+  element<HTMLDialogElement>("#bug-boards-dialog").close();
+
 void (async () => {
   if (!state.token) {
     show("auth-view");
@@ -197,6 +229,7 @@ void (async () => {
     await loadLobby();
     const match = location.hash.match(/^#game\/(\d+)$/);
     if (match?.[1]) await openGame(Number(match[1]));
+    else if (location.hash === "#admin" && isAdmin()) openAdmin();
   } catch {
     await logout();
   }

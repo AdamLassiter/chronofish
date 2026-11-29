@@ -27,6 +27,41 @@ export interface User {
   gamesPlayed: number;
   supportedRulesets?: Ruleset[];
   referenceRules?: boolean;
+  /** Present only on the signed-in account. */
+  isAdmin?: boolean;
+}
+
+/** A queued, running or finished background task, as administrators see it. */
+export interface AdminJob {
+  id: number;
+  kind: string;
+  gameId: number | null;
+  payload: unknown;
+  status: "queued" | "running" | "done" | "failed";
+  progress: number;
+  total: number;
+  error: string | null;
+  /** Display name of whoever queued it; null for scheduled tasks. */
+  requestedBy: string | null;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+}
+
+export interface BugReport {
+  id: number;
+  gameId: number;
+  reporter: User;
+  gameVersion: number;
+  expectedBehavior: string;
+  actualBehavior: string;
+  gameSummary: unknown;
+  gameState: unknown;
+  history: unknown;
+  serverVersion: string;
+  status: "unresolved" | "closed";
+  createdAt: number;
+  closedAt: number | null;
 }
 
 export interface Position {

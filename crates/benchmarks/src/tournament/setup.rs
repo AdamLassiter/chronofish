@@ -44,16 +44,16 @@ const BOT_CHOICES: &[(&str, &str)] = &[
         "Grabablanca: greedy, the best handcrafted evaluation one action ahead.",
     ),
     (
-        "blueshift-1k",
-        "Deep Blueshift with a 1k-node budget (the server's easy level).",
+        "blueshift-10k",
+        "Deep Blueshift with a 10k-node budget (the server's easy level).",
     ),
     (
-        "blueshift-10k",
-        "Deep Blueshift with a 10k-node budget (the server's medium level).",
+        "blueshift-100k",
+        "Deep Blueshift with a 100k-node budget (the server's medium level).",
     ),
     (
         "blueshift",
-        "Deep Blueshift with its default 80k-node budget (the server's hard level). Slow in 5D.",
+        "Deep Blueshift with its default 1M-node budget (the server's hard level). Slow.",
     ),
     (
         "carlsen",

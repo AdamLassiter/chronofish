@@ -207,9 +207,11 @@ fn blueshift_levels_have_rising_budgets_and_their_own_accounts() {
     assert_eq!(
         names,
         [
+            "bot-deep-blueshift-tiny",
             "bot-deep-blueshift-easy",
             "bot-deep-blueshift-medium",
-            "bot-deep-blueshift"
+            "bot-deep-blueshift",
+            "bot-deepest-blueshift"
         ]
     );
     assert_eq!(

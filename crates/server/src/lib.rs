@@ -2,6 +2,7 @@ mod analysis;
 mod api;
 mod db;
 mod jobs;
+mod tournament;
 mod web;
 
 use std::path::Path;
@@ -26,6 +27,21 @@ impl AppState {
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
         let database = Database::open(path)?;
+        // CHRONOFISH_ADMINS: comma-separated usernames to make administrators.
+        let admins: Vec<String> = std::env::var("CHRONOFISH_ADMINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect();
+        if !admins.is_empty() {
+            let granted = database.grant_admins(&admins)?;
+            tracing::info!(
+                granted,
+                listed = admins.len(),
+                "administrator accounts granted"
+            );
+        }
         let search = SearchConfig {
             simulations: env_parse("CHRONOFISH_AZ_SIMULATIONS")?.unwrap_or(48),
             ..SearchConfig::default()
@@ -88,6 +104,7 @@ impl AppState {
                 Box::new(DeepBlueshift::level(BlueshiftLevel::Easy)),
                 Box::new(DeepBlueshift::level(BlueshiftLevel::Medium)),
                 Box::new(blueshift),
+                Box::new(DeepBlueshift::level(BlueshiftLevel::Max)),
                 Box::new(carlsen),
                 Box::new(RulesetBot {
                     legacy: alpha_now,

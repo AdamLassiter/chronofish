@@ -14,6 +14,7 @@ const INDEX: &str = include_str!("../../../web/dist/index.html");
 /// and imports the rest. A test checks that this lists every module in `web/dist`.
 const SCRIPTS: &[(&str, &str)] = &[
     script!("actions.js"),
+    script!("admin.js"),
     script!("analysis.js"),
     script!("api.js"),
     script!("app.js"),
@@ -131,6 +132,9 @@ mod tests {
         assert!(INDEX.contains("Board colours"));
         assert!(INDEX.contains("id=\"analysis-dialog\""));
         assert!(INDEX.contains("id=\"analyse-game\""));
+        assert!(INDEX.contains("id=\"admin-view\""));
+        assert!(INDEX.contains("id=\"admin-jobs\""));
+        assert!(INDEX.contains("id=\"admin-bug-list\""));
         assert!(app.contains("timeline-row"));
         assert!(app.contains("present-line"));
         assert!(app.contains("Required"));
@@ -150,6 +154,8 @@ mod tests {
         assert!(app.contains("move-badge"));
         assert!(app.contains("Engine analysis complete"));
         assert!(app.contains("engine-arrow"));
+        assert!(app.contains("/api/admin/jobs"));
+        assert!(app.contains("isAdmin"));
         assert!(STYLES.contains("--board-width: 282px"));
         assert!(STYLES.contains("repeat(var(--time-columns), var(--board-width))"));
         assert!(STYLES.contains("100dvh"));
