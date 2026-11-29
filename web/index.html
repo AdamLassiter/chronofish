@@ -115,6 +115,19 @@
             <button id="raise-bug" type="button">Raise a bug</button>
             <button id="abandon-game" type="button">Abandon game</button>
             <button
+              id="analyse-game"
+              type="button"
+              aria-controls="analysis-dialog"
+              disabled
+            >
+              Analyse
+            </button>
+            <select
+              id="review-select"
+              aria-label="Engine review shown on the boards"
+              hidden
+            ></select>
+            <button
               id="toggle-history"
               type="button"
               aria-controls="history-drawer"
@@ -167,6 +180,7 @@
               ×
             </button>
           </div>
+          <div id="review-summary"></div>
           <ol id="move-history"></ol>
         </aside>
       </section>
@@ -203,6 +217,42 @@
       <section id="rules" class="rules" aria-label="Rules">
         <p class="help-note">Loading the rules…</p>
       </section>
+    </dialog>
+    <dialog
+      id="analysis-dialog"
+      class="app-dialog"
+      aria-labelledby="analysis-title"
+    >
+      <form id="analysis-form" class="analysis-form">
+        <div class="dialog-heading">
+          <h2 id="analysis-title">Engine analysis</h2>
+          <button
+            id="close-analysis"
+            class="dialog-close"
+            type="button"
+            aria-label="Close engine analysis"
+          >
+            ×
+          </button>
+        </div>
+        <p class="help-note">
+          The engine scores every position of the game, then rates each move as
+          a blunder, neutral, good or brilliant and shows its own choice where
+          it differs. This runs in the background and can take several minutes.
+        </p>
+        <label
+          >Engine
+          <select id="analysis-engine" name="engine"></select>
+        </label>
+        <ul id="analysis-list" class="analysis-list"></ul>
+        <p id="analysis-error" class="error" role="alert"></p>
+        <div class="bug-report-actions">
+          <button id="cancel-analysis" type="button">Cancel</button>
+          <button id="request-analysis" class="primary" type="submit">
+            Analyse game
+          </button>
+        </div>
+      </form>
     </dialog>
     <dialog
       id="bug-report-dialog"

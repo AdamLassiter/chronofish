@@ -129,6 +129,9 @@ export function renderMoveArrows(grid: HTMLElement, arrows: MoveArrow[]): void {
       <marker id="move-arrow-head" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="3" markerHeight="3" orient="auto-start-reverse">
         <path d="M 0 0 L 10 5 L 0 10 z"></path>
       </marker>
+      <marker id="engine-arrow-head" class="engine-arrow-head" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="3" markerHeight="3" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z"></path>
+      </marker>
     </defs>
   `;
   const centers = measureSquareCenters(grid);
@@ -139,9 +142,16 @@ export function renderMoveArrows(grid: HTMLElement, arrows: MoveArrow[]): void {
     const pathData = arrowPath(from, to);
     if (!pathData) continue;
     const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("class", "move-arrow");
+    const engine = arrow.kind === "engine";
+    path.setAttribute(
+      "class",
+      engine ? "move-arrow engine-arrow" : "move-arrow",
+    );
     path.setAttribute("d", pathData);
-    path.setAttribute("marker-end", "url(#move-arrow-head)");
+    path.setAttribute(
+      "marker-end",
+      engine ? "url(#engine-arrow-head)" : "url(#move-arrow-head)",
+    );
     svg.append(path);
   }
   grid.append(svg);

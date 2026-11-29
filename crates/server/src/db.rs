@@ -58,7 +58,38 @@ pub(crate) struct GameSummary {
     pub created_at: i64,
     pub updated_at: i64,
     pub finished_at: Option<i64>,
+    /// Best engine-analysis state for the game: `done` if any analysis finished, else
+    /// the newest job's status. Filled in only for lobby listings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysis_status: Option<String>,
 }
+
+/// One row of the `jobs` queue table.
+#[derive(Clone, Debug)]
+pub(crate) struct Job {
+    pub id: i64,
+    pub kind: String,
+    pub game_id: Option<i64>,
+    pub payload: serde_json::Value,
+    pub status: String,
+    pub progress: i64,
+    pub total: i64,
+    pub result: Option<serde_json::Value>,
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+/// A recorded action together with the game state it produced.
+#[derive(Clone, Debug)]
+pub(crate) struct ActionState {
+    pub sequence: i64,
+    pub action: serde_json::Value,
+    pub state: Game,
+}
+
+const JOB_COLUMNS: &str = "id, kind, game_id, payload_json, status, progress, total, result_json,
+     error, created_at, finished_at";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -175,6 +206,26 @@ impl Database {
                 created_at INTEGER NOT NULL,
                 closed_at INTEGER
             );
+            CREATE TABLE IF NOT EXISTS jobs (
+                id INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL,
+                game_id INTEGER REFERENCES games(id) ON DELETE CASCADE,
+                dedupe_key TEXT UNIQUE,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                progress INTEGER NOT NULL DEFAULT 0,
+                total INTEGER NOT NULL DEFAULT 0,
+                result_json TEXT,
+                error TEXT,
+                requested_by INTEGER REFERENCES users(id),
+                created_at INTEGER NOT NULL,
+                started_at INTEGER,
+                finished_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, id);
+            CREATE INDEX IF NOT EXISTS jobs_game ON jobs(game_id, kind);
+            -- A job left running by a process that stopped goes back on the queue.
+            UPDATE jobs SET status = 'queued', started_at = NULL WHERE status = 'running';
             CREATE INDEX IF NOT EXISTS games_players ON games(attacker_id, defender_id, updated_at);
             CREATE INDEX IF NOT EXISTS moves_game ON moves(game_id, sequence);
             CREATE INDEX IF NOT EXISTS bug_reports_status ON bug_reports(status, created_at);
@@ -405,12 +456,157 @@ impl Database {
             .collect::<Result<_, _>>()?;
         ids.into_iter()
             .map(|id| {
-                Self::game_by_id_on(&connection, id)?.map_or_else(
-                    || Err(rusqlite::Error::QueryReturnedNoRows.into()),
-                    |game| Ok(game.summary()),
-                )
+                let game = Self::game_by_id_on(&connection, id)?
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                Ok(GameSummary {
+                    analysis_status: Self::analysis_status_on(&connection, id)?,
+                    ..game.summary()
+                })
             })
             .collect()
+    }
+
+    fn analysis_status_on(
+        connection: &Connection,
+        game_id: i64,
+    ) -> rusqlite::Result<Option<String>> {
+        connection
+            .query_row(
+                "SELECT status FROM jobs WHERE game_id = ?1 AND kind = 'analysis'
+                 ORDER BY status = 'done' DESC, id DESC LIMIT 1",
+                [game_id],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    /// Every recorded action of a game in order, with the state after it.
+    pub fn action_states(
+        &self,
+        game_id: i64,
+    ) -> Result<Vec<ActionState>, Box<dyn std::error::Error>> {
+        let connection = self.connection.lock().expect("database mutex poisoned");
+        let mut statement = connection.prepare(
+            "SELECT sequence, action_json, state_json FROM moves
+             WHERE game_id = ?1 ORDER BY sequence",
+        )?;
+        let raw: Vec<(i64, String, String)> = statement
+            .query_map([game_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        raw.into_iter()
+            .map(|(sequence, action, state)| {
+                Ok(ActionState {
+                    sequence,
+                    action: serde_json::from_str(&action)?,
+                    state: serde_json::from_str(&state)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Queues a job, or returns the job already holding `dedupe_key`. A failed job with
+    /// that key is reset and queued again; a queued, running, or finished one is kept.
+    pub fn enqueue_job(
+        &self,
+        kind: &str,
+        game_id: Option<i64>,
+        dedupe_key: &str,
+        payload: &serde_json::Value,
+        requested_by: i64,
+    ) -> Result<Job, Box<dyn std::error::Error>> {
+        let connection = self.connection.lock().expect("database mutex poisoned");
+        connection.execute(
+            "INSERT INTO jobs (kind, game_id, dedupe_key, payload_json, requested_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(dedupe_key) DO UPDATE SET
+                 status = 'queued', progress = 0, total = 0, result_json = NULL, error = NULL,
+                 payload_json = excluded.payload_json, requested_by = excluded.requested_by,
+                 created_at = excluded.created_at, started_at = NULL, finished_at = NULL
+             WHERE jobs.status = 'failed'",
+            params![
+                kind,
+                game_id,
+                dedupe_key,
+                serde_json::to_string(payload)?,
+                requested_by,
+                now()
+            ],
+        )?;
+        connection.query_row(
+            &format!("SELECT {JOB_COLUMNS} FROM jobs WHERE dedupe_key = ?1"),
+            [dedupe_key],
+            job_from_row,
+        )?
+    }
+
+    /// Takes the oldest queued job and marks it running.
+    pub fn claim_next_job(&self) -> Result<Option<Job>, Box<dyn std::error::Error>> {
+        let connection = self.connection.lock().expect("database mutex poisoned");
+        let job = connection
+            .query_row(
+                &format!(
+                    "UPDATE jobs SET status = 'running', started_at = ?1
+                     WHERE id = (SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1)
+                     RETURNING {JOB_COLUMNS}"
+                ),
+                [now()],
+                job_from_row,
+            )
+            .optional()?;
+        job.transpose()
+    }
+
+    pub fn job_progress(&self, id: i64, progress: i64, total: i64) -> rusqlite::Result<()> {
+        self.connection
+            .lock()
+            .expect("database mutex poisoned")
+            .execute(
+                "UPDATE jobs SET progress = ?1, total = ?2 WHERE id = ?3",
+                params![progress, total, id],
+            )
+            .map(|_| ())
+    }
+
+    pub fn finish_job(
+        &self,
+        id: i64,
+        result: &serde_json::Value,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.connection
+            .lock()
+            .expect("database mutex poisoned")
+            .execute(
+                "UPDATE jobs SET status = 'done', result_json = ?1, progress = total,
+                                 finished_at = ?2 WHERE id = ?3",
+                params![serde_json::to_string(result)?, now(), id],
+            )?;
+        Ok(())
+    }
+
+    pub fn fail_job(&self, id: i64, error: &str) -> rusqlite::Result<()> {
+        self.connection
+            .lock()
+            .expect("database mutex poisoned")
+            .execute(
+                "UPDATE jobs SET status = 'failed', error = ?1, finished_at = ?2 WHERE id = ?3",
+                params![error, now(), id],
+            )
+            .map(|_| ())
+    }
+
+    pub fn jobs_for_game(
+        &self,
+        game_id: i64,
+        kind: &str,
+    ) -> Result<Vec<Job>, Box<dyn std::error::Error>> {
+        let connection = self.connection.lock().expect("database mutex poisoned");
+        let mut statement = connection.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs WHERE game_id = ?1 AND kind = ?2 ORDER BY id"
+        ))?;
+        let jobs = statement
+            .query_map(params![game_id, kind], job_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        jobs.into_iter().collect()
     }
 
     /// The most recent recorded position with no staged moves, and the move sequence
@@ -680,6 +876,15 @@ impl Database {
 }
 
 impl StoredGame {
+    /// The position the game started from, before any recorded action.
+    pub fn initial_game(&self) -> Game {
+        if self.game.uses_reference_rules() {
+            Game::new_reference(self.ruleset)
+        } else {
+            Game::new(self.ruleset)
+        }
+    }
+
     pub fn side_user(&self, side: Side) -> &UserRecord {
         match side {
             Side::White => &self.attacker,
@@ -700,6 +905,7 @@ impl StoredGame {
             created_at: self.created_at,
             updated_at: self.updated_at,
             finished_at: self.finished_at,
+            analysis_status: None,
         }
     }
 }
@@ -765,6 +971,33 @@ fn finish_and_rate(
     Ok(())
 }
 
+/// Reads a [`JOB_COLUMNS`] row. The outer result is the row read; the inner one parses
+/// its JSON columns.
+fn job_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<Job, Box<dyn std::error::Error>>> {
+    let payload: String = row.get(3)?;
+    let result: Option<String> = row.get(7)?;
+    let (id, kind, game_id, status) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(4)?);
+    let (progress, total, error) = (row.get(5)?, row.get(6)?, row.get(8)?);
+    let (created_at, finished_at) = (row.get(9)?, row.get(10)?);
+    Ok((|| {
+        Ok(Job {
+            id,
+            kind,
+            game_id,
+            payload: serde_json::from_str(&payload)?,
+            status,
+            progress,
+            total,
+            result: result.as_deref().map(serde_json::from_str).transpose()?,
+            error,
+            created_at,
+            finished_at,
+        })
+    })())
+}
+
 fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserRecord> {
     Ok(UserRecord {
         id: row.get(0)?,
@@ -806,6 +1039,75 @@ fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queue_fixture() -> (Database, i64) {
+        let database = Database::in_memory().expect("database");
+        let user = database
+            .create_human("queuer", "Queuer", "hash")
+            .expect("user");
+        (database, user.id)
+    }
+
+    #[test]
+    fn enqueue_dedupes_on_its_key_and_requeues_only_failed_jobs() {
+        let (database, user) = queue_fixture();
+        let payload = serde_json::json!({ "engine": "x" });
+        let first = database
+            .enqueue_job("analysis", None, "k", &payload, user)
+            .unwrap();
+        assert_eq!(first.status, "queued");
+        let again = database
+            .enqueue_job("analysis", None, "k", &payload, user)
+            .unwrap();
+        assert_eq!(again.id, first.id);
+
+        let claimed = database.claim_next_job().unwrap().expect("claimed");
+        database
+            .finish_job(claimed.id, &serde_json::json!(1))
+            .unwrap();
+        let done = database
+            .enqueue_job("analysis", None, "k", &payload, user)
+            .unwrap();
+        assert_eq!(done.status, "done", "finished jobs are not repeated");
+
+        let other = database
+            .enqueue_job("analysis", None, "other", &payload, user)
+            .unwrap();
+        database.claim_next_job().unwrap().expect("claimed");
+        database.fail_job(other.id, "boom").unwrap();
+        let retried = database
+            .enqueue_job("analysis", None, "other", &payload, user)
+            .unwrap();
+        assert_eq!(retried.id, other.id);
+        assert_eq!(retried.status, "queued");
+        assert_eq!(retried.error, None);
+    }
+
+    #[test]
+    fn claims_are_first_in_first_out_and_running_jobs_survive_a_restart() {
+        let (database, user) = queue_fixture();
+        let payload = serde_json::json!({});
+        let first = database
+            .enqueue_job("analysis", None, "a", &payload, user)
+            .unwrap();
+        let second = database
+            .enqueue_job("analysis", None, "b", &payload, user)
+            .unwrap();
+        let claimed = database.claim_next_job().unwrap().expect("claimed");
+        assert_eq!(claimed.id, first.id);
+        assert_eq!(claimed.status, "running");
+        assert_eq!(
+            database.claim_next_job().unwrap().expect("claimed").id,
+            second.id
+        );
+        assert!(database.claim_next_job().unwrap().is_none());
+
+        database.migrate().expect("restart");
+        assert_eq!(
+            database.claim_next_job().unwrap().expect("requeued").id,
+            first.id
+        );
+    }
 
     #[test]
     fn raven_is_renamed_to_bobby_fissure_keeping_its_account() {

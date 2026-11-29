@@ -12,6 +12,8 @@ export const state: AppState = {
   current: null,
   selected: null,
   poll: null,
+  analyses: null,
+  review: { engine: null, focused: null },
 };
 
 export function currentGame(): GameDetail {

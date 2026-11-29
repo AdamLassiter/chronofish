@@ -1,6 +1,14 @@
 /** Renders the multiverse of boards for the current game. */
 
 import { chooseSquare } from "./actions.js";
+import {
+  renderAnalysisControls,
+  reviewArrows,
+  reviewBadge,
+  reviewBySource,
+  reviewSummary,
+  shownReview,
+} from "./analysis.js";
 import { element } from "./dom.js";
 import { renderEvaluationFrame } from "./evaluation.js";
 import { groupHistory, renderHistoryTurn } from "./history.js";
@@ -9,6 +17,7 @@ import { formatPosition, legalTargets, samePosition } from "./moves.js";
 import { followPresentLine } from "./scroll.js";
 import { currentGame, requests, state } from "./state.js";
 import {
+  AnalysedAction,
   BoardSnapshot,
   BoardStatus,
   GameView,
@@ -20,6 +29,9 @@ import {
   Timeline,
 } from "./types.js";
 import { highlightKey, movementVisuals, renderMoveArrows } from "./visuals.js";
+
+/** Rated moves keyed by the square the piece left; see `reviewBySource`. */
+type ReviewSources = Map<string, { index: number; analysed: AnalysedAction }>;
 
 export function latestTime(timeline: Timeline): number | undefined {
   return timeline.boards.reduce<number | undefined>(
@@ -83,6 +95,10 @@ export function renderGame(): void {
   element<HTMLButtonElement>("#abandon-game").disabled = finished;
   if (finished) stopPolling();
   renderEvaluationFrame(summary, viewerSide);
+  renderAnalysisControls();
+  // An engine review is drawn only on finished games, whose history is fixed.
+  const review = finished ? shownReview() : null;
+  const reviewed: ReviewSources = review ? reviewBySource(review) : new Map();
   const presentTime = currentPresentTime(game);
   const maxTime = Math.max(
     presentTime,
@@ -101,14 +117,31 @@ export function renderGame(): void {
   );
   grid.replaceChildren(
     ...timelines.map((timeline) =>
-      renderTimeline(game, timeline, maxTime, presentTime, targets, highlights),
+      renderTimeline(
+        game,
+        timeline,
+        maxTime,
+        presentTime,
+        targets,
+        highlights,
+        reviewed,
+      ),
     ),
   );
+  const ratings = new Map(
+    (review?.actions ?? []).map((analysed, index) => [
+      analysed.sequence,
+      { analysed, index },
+    ]),
+  );
+  element("#review-summary").replaceChildren(
+    ...(review ? [reviewSummary(review)] : []),
+  );
   element<HTMLOListElement>("#move-history").replaceChildren(
-    ...groupHistory(history).map(renderHistoryTurn),
+    ...groupHistory(history).map((turn) => renderHistoryTurn(turn, ratings)),
   );
   requestAnimationFrame(() => {
-    renderMoveArrows(grid, arrows);
+    renderMoveArrows(grid, [...arrows, ...reviewArrows(review)]);
     const stage = element("#multiverse");
     const origin = grid.querySelector<HTMLElement>('[data-board="0:0"]');
     const firstLayout = Boolean(origin) && !stage.dataset.positioned;
@@ -130,6 +163,7 @@ export function renderTimeline(
   presentTime: number,
   targets: Position[],
   highlights: HighlightMap,
+  reviewed: ReviewSources,
 ): HTMLElement {
   const row = document.createElement("div");
   row.className = "timeline-row";
@@ -153,6 +187,7 @@ export function renderTimeline(
       presentTime,
       targets,
       highlights,
+      reviewed,
     );
     board.style.gridColumn = String(snapshot.time + 1);
     row.append(board);
@@ -167,6 +202,7 @@ export function renderBoard(
   presentTime: number,
   targets: Position[],
   highlights: HighlightMap,
+  reviewed: ReviewSources,
 ): HTMLElement {
   const card = document.createElement("article");
   card.className = "board-card";
@@ -207,6 +243,15 @@ export function renderBoard(
         square.classList.add("was-move-target");
       if (squareHighlights?.has("check")) square.classList.add("is-check");
       square.title = `${formatPosition(position)}${piece ? ` ${piece.color} ${piece.type}` : ""}`;
+      const rating = reviewed.get(highlightKey(position));
+      if (rating) {
+        square.append(reviewBadge(rating.analysed, rating.index));
+        square.classList.toggle(
+          "is-reviewed",
+          state.review.focused === rating.index,
+        );
+        square.ariaLabel = `${square.ariaLabel}, ${rating.analysed.category} move`;
+      }
       square.onclick = () => chooseSquare(position);
       board.append(square);
     }

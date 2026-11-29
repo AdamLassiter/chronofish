@@ -6,6 +6,13 @@ import {
   submitTurn,
   undoStagedMove,
 } from "./actions.js";
+import {
+  chooseReview,
+  focusReview,
+  openAnalysisDialog,
+  requestAnalysis,
+  resetAnalyses,
+} from "./analysis.js";
 import { api } from "./api.js";
 import { renderGame } from "./board.js";
 import {
@@ -95,6 +102,7 @@ newGameForm.onsubmit = (event) => {
       });
       delete element("#multiverse").dataset.positioned;
       delete element("#multiverse").dataset.presentTime;
+      resetAnalyses();
       renderGame();
       show("game-view");
       startPolling(currentGame().summary.id);
@@ -146,10 +154,30 @@ element<HTMLButtonElement>("#close-history").onclick = () =>
   setHistoryOpen(false);
 
 document.addEventListener("keydown", (event) => {
-  // Open dialogs handle Escape themselves; this closes the non-modal drawer.
-  if (event.key === "Escape" && !document.querySelector("dialog[open]"))
-    setHistoryOpen(false);
+  // Open dialogs handle Escape themselves; this closes the non-modal drawer
+  // and lets go of a picked engine-reviewed move.
+  if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
+  setHistoryOpen(false);
+  if (state.review.focused !== null) focusReview(null);
 });
+
+element<HTMLButtonElement>("#analyse-game").onclick = openAnalysisDialog;
+
+element<HTMLSelectElement>("#review-select").onchange = (event) =>
+  chooseReview((event.target as HTMLSelectElement).value);
+
+const analysisForm = element<HTMLFormElement>("#analysis-form");
+
+analysisForm.onsubmit = (event) => {
+  event.preventDefault();
+  void requestAnalysis();
+};
+
+element<HTMLButtonElement>("#close-analysis").onclick = () =>
+  element<HTMLDialogElement>("#analysis-dialog").close();
+
+element<HTMLButtonElement>("#cancel-analysis").onclick = () =>
+  element<HTMLDialogElement>("#analysis-dialog").close();
 
 element<HTMLButtonElement>("#open-help").onclick = () => void openHelp();
 

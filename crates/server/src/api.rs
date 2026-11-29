@@ -16,18 +16,24 @@ use serde_json::json;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
-use crate::db::{BugReport, Database, GameSummary, MoveRecord, StoredGame, UserRecord};
+use crate::analysis::AnalysisEngine;
+use crate::db::{BugReport, Database, GameSummary, Job, MoveRecord, StoredGame, UserRecord};
+use crate::jobs::JobSignal;
 use crate::web;
 
 type BotMap = HashMap<i64, Box<dyn AiPlayer>>;
 
 #[derive(Clone)]
 pub struct AppState {
-    database: Database,
+    pub(crate) database: Database,
     bots: Arc<Mutex<BotMap>>,
     bug_admin_token: Option<String>,
     /// Latest evaluation per game. Held while searching, so one search runs at a time.
     evaluations: Arc<Mutex<HashMap<i64, Evaluation>>>,
+    /// Engines offered for reviewing finished games.
+    pub(crate) analysis_engines: Arc<Vec<AnalysisEngine>>,
+    /// Wakes the job worker when a job is queued.
+    pub(crate) jobs: JobSignal,
 }
 
 /// Engine verdict on a game's last submitted position. Staged moves are ignored.
@@ -97,6 +103,40 @@ struct VersionBody {
 }
 
 #[derive(Deserialize)]
+struct AnalysisBody {
+    engine: String,
+}
+
+#[derive(Serialize)]
+struct AnalysisEngineInfo {
+    id: &'static str,
+    name: &'static str,
+}
+
+/// One engine's review of a game: queued, running, done (with its result), or failed.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AnalysisStatus {
+    engine: String,
+    engine_name: String,
+    status: String,
+    /// Positions scored so far, out of `total`.
+    progress: i64,
+    total: i64,
+    error: Option<String>,
+    result: Option<serde_json::Value>,
+    requested_at: i64,
+    finished_at: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct GameAnalyses {
+    /// Engines that can review this game.
+    engines: Vec<AnalysisEngineInfo>,
+    analyses: Vec<AnalysisStatus>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BugReportBody {
     version: i64,
@@ -139,11 +179,24 @@ impl AppState {
             database,
             bots: Arc::new(Mutex::new(bots)),
             evaluations: Arc::new(Mutex::new(HashMap::new())),
+            analysis_engines: Arc::new(Vec::new()),
+            jobs: JobSignal::default(),
             bug_admin_token: std::env::var("CHRONOFISH_BUG_ADMIN_TOKEN")
                 .ok()
                 .map(|token| token.trim().to_owned())
                 .filter(|token| !token.is_empty()),
         })
+    }
+
+    pub(crate) fn with_analysis_engines(mut self, engines: Vec<AnalysisEngine>) -> Self {
+        self.analysis_engines = Arc::new(engines);
+        self
+    }
+
+    /// Starts the background thread that runs queued jobs such as engine analyses.
+    #[must_use]
+    pub fn spawn_job_worker(&self) -> std::thread::JoinHandle<()> {
+        crate::jobs::spawn_worker(self.clone())
     }
 
     #[cfg(test)]
@@ -171,6 +224,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/games", get(games).post(create_game))
         .route("/api/games/{id}", get(get_game))
         .route("/api/games/{id}/evaluation", get(get_evaluation))
+        .route(
+            "/api/games/{id}/analyses",
+            get(game_analyses).post(request_analysis),
+        )
         .route("/api/games/{id}/moves", post(play_move))
         .route("/api/games/{id}/undo", post(undo_staged_move))
         .route("/api/games/{id}/submit", post(submit_turn))
@@ -429,16 +486,7 @@ fn evaluate_submitted(state: &AppState, stored: &StoredGame) -> Result<Evaluatio
             .database
             .latest_submitted_state(stored.id)
             .map_err(ApiError::internal)?
-            .unwrap_or_else(|| {
-                (
-                    0,
-                    if stored.game.uses_reference_rules() {
-                        chronofish_core::Game::new_reference(stored.ruleset)
-                    } else {
-                        chronofish_core::Game::new(stored.ruleset)
-                    },
-                )
-            })
+            .unwrap_or_else(|| (0, stored.initial_game()))
     } else {
         (stored.version, stored.game.clone())
     };
@@ -526,6 +574,99 @@ const fn white_sign(side: Side) -> f32 {
         Side::White => 1.0,
         Side::Black => -1.0,
     }
+}
+
+async fn game_analyses(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<GameAnalyses>, ApiError> {
+    run_game_work(move || {
+        let user = authenticated_user(&state, &headers)?;
+        let stored = load_participating_game(&state, id, user.id)?;
+        Ok(Json(analyses_for(&state, &stored)?))
+    })
+    .await
+}
+
+async fn request_analysis(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<AnalysisBody>,
+) -> Result<Json<GameAnalyses>, ApiError> {
+    run_game_work(move || {
+        let user = authenticated_user(&state, &headers)?;
+        let stored = load_participating_game(&state, id, user.id)?;
+        if stored.status == "active" {
+            return Err(ApiError::bad_request(
+                "finish the game before asking for an engine analysis",
+            ));
+        }
+        let engine = state
+            .analysis_engines
+            .iter()
+            .find(|engine| engine.id == body.engine && engine.supports(stored.ruleset))
+            .ok_or_else(|| ApiError::bad_request("that engine can't analyse this game"))?;
+        state
+            .database
+            .enqueue_job(
+                "analysis",
+                Some(stored.id),
+                &format!("analysis:{}:{}", stored.id, engine.id),
+                &json!({ "engine": engine.id }),
+                user.id,
+            )
+            .map_err(ApiError::internal)?;
+        state.jobs.notify();
+        Ok(Json(analyses_for(&state, &stored)?))
+    })
+    .await
+}
+
+fn analyses_for(state: &AppState, stored: &StoredGame) -> Result<GameAnalyses, ApiError> {
+    let jobs = state
+        .database
+        .jobs_for_game(stored.id, "analysis")
+        .map_err(ApiError::internal)?;
+    let name = |id: &str| {
+        state
+            .analysis_engines
+            .iter()
+            .find(|engine| engine.id == id)
+            .map_or_else(|| id.to_owned(), |engine| engine.name.to_owned())
+    };
+    Ok(GameAnalyses {
+        engines: state
+            .analysis_engines
+            .iter()
+            .filter(|engine| engine.supports(stored.ruleset))
+            .map(|engine| AnalysisEngineInfo {
+                id: engine.id,
+                name: engine.name,
+            })
+            .collect(),
+        analyses: jobs
+            .into_iter()
+            .map(|job: Job| {
+                let engine = job.payload["engine"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                AnalysisStatus {
+                    engine_name: name(&engine),
+                    engine,
+                    status: job.status,
+                    progress: job.progress,
+                    total: job.total,
+                    error: job.error,
+                    result: job.result,
+                    requested_at: job.created_at,
+                    finished_at: job.finished_at,
+                }
+            })
+            .collect(),
+    })
 }
 
 async fn play_move(
@@ -1022,7 +1163,7 @@ mod tests {
 
     use super::*;
     use chronofish_classic::{BlueshiftLevel, BobbyFissureBot, DeepBlueshift};
-    use chronofish_core::{AiDecision, AiProfile, Game};
+    use chronofish_core::{AiDecision, AiProfile, Game, Ruleset};
 
     struct FailsOnceBot {
         failed: bool,
@@ -1594,6 +1735,122 @@ mod tests {
 
         let (status, _) = request(&app, "GET", &path, None, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // One end-to-end walk through the analysis flow.
+    async fn finished_games_can_be_queued_for_engine_analysis() {
+        let state = AppState::new(
+            Database::in_memory().expect("database"),
+            vec![Box::new(BobbyFissureBot::default())],
+        )
+        .expect("state")
+        .with_analysis_engines(vec![crate::analysis::AnalysisEngine {
+            id: "deep-blueshift",
+            name: "Deep Blueshift",
+            rulesets: &[Ruleset::Standard],
+            build: Arc::new(|_| {
+                Box::new(DeepBlueshift::level(BlueshiftLevel::Easy).with_max_nodes(300))
+            }),
+        }]);
+        let app = router(state.clone());
+        let (_, session) = request(
+            &app,
+            "POST",
+            "/api/auth/register",
+            None,
+            Some(json!({ "username": "reviewer", "password": "review-password" })),
+        )
+        .await;
+        let token = session["token"].as_str().expect("token");
+        let (_, created) = request(
+            &app,
+            "POST",
+            "/api/games",
+            Some(token),
+            Some(
+                json!({"opponent": "bot-bobby-fissure", "ruleset": "standard", "playAs": "white"}),
+            ),
+        )
+        .await;
+        let game_id = created["summary"]["id"].as_i64().expect("game id");
+        let analyses = format!("/api/games/{game_id}/analyses");
+        let movement = created["game"]["legalActions"][0]["movement"].clone();
+        let (status, played) = request(
+            &app,
+            "POST",
+            &format!("/api/games/{game_id}/moves"),
+            Some(token),
+            Some(json!({ "version": 0, "movement": movement })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, listed) = request(&app, "GET", &analyses, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            listed["engines"],
+            json!([{"id": "deep-blueshift", "name": "Deep Blueshift"}])
+        );
+        let (status, refused) = request(
+            &app,
+            "POST",
+            &analyses,
+            Some(token),
+            Some(json!({ "engine": "deep-blueshift" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+
+        let (status, _) = request(
+            &app,
+            "POST",
+            &format!("/api/games/{game_id}/abandon"),
+            Some(token),
+            Some(json!({ "version": played["summary"]["version"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = request(
+            &app,
+            "POST",
+            &analyses,
+            Some(token),
+            Some(json!({ "engine": "bot-bobby-fissure" })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "only analysis engines are offered"
+        );
+        let (status, queued) = request(
+            &app,
+            "POST",
+            &analyses,
+            Some(token),
+            Some(json!({ "engine": "deep-blueshift" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(queued["analyses"][0]["status"], "queued");
+        let (_, games) = request(&app, "GET", "/api/games", Some(token), None).await;
+        assert_eq!(games[0]["analysisStatus"], "queued");
+
+        assert!(crate::jobs::run_next(&state));
+        assert!(!crate::jobs::run_next(&state));
+        let (_, done) = request(&app, "GET", &analyses, Some(token), None).await;
+        let review = &done["analyses"][0];
+        assert_eq!(review["status"], "done", "{review}");
+        assert_eq!(review["engineName"], "Deep Blueshift");
+        assert_eq!(review["progress"], review["total"]);
+        // The player's move and the bot's reply are rated; the concession isn't.
+        let actions = review["result"]["actions"].as_array().expect("actions");
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["side"], "white");
+        assert_eq!(actions[0]["action"]["movement"], movement);
+        let (_, games) = request(&app, "GET", "/api/games", Some(token), None).await;
+        assert_eq!(games[0]["analysisStatus"], "done");
     }
 
     #[tokio::test]

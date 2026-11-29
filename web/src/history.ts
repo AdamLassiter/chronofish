@@ -1,9 +1,12 @@
 /** The move history drawer. */
 
+import { CATEGORY_GLYPHS, focusReview, reviewTitle } from "./analysis.js";
 import { element } from "./dom.js";
 import { formatMove, moves } from "./moves.js";
+import { state } from "./state.js";
 import {
   AiDecision,
+  AnalysedAction,
   ConcedeAction,
   HistoryTurn,
   MoveRecord,
@@ -63,7 +66,18 @@ export function groupHistory(entries: MoveRecord[]): HistoryTurn[] {
   return turns;
 }
 
-export function renderHistoryTurn(turn: HistoryTurn): HTMLLIElement {
+/** Engine ratings of history entries, keyed by sequence. */
+export type HistoryRatings = Map<
+  number,
+  { analysed: AnalysedAction; index: number }
+>;
+
+export function renderHistoryTurn(
+  turn: HistoryTurn,
+  ratings: HistoryRatings = new Map(),
+): HTMLLIElement {
+  const rated = turn.entries.filter((entry) => ratings.has(entry.sequence));
+  if (rated.length > 0) return renderRatedTurn(turn, ratings);
   const item = document.createElement("li");
   const actions = turn.entries.map(recordedAction);
   const moves = actions
@@ -102,6 +116,46 @@ export function renderHistoryTurn(turn: HistoryTurn): HTMLLIElement {
     }
     details.append(summary, lines);
     item.append(details);
+  }
+  return item;
+}
+
+/** A turn from an engine-reviewed game: each move is a button that picks it. */
+function renderRatedTurn(
+  turn: HistoryTurn,
+  ratings: HistoryRatings,
+): HTMLLIElement {
+  const item = document.createElement("li");
+  item.className = "rated-turn";
+  item.append(`${turn.actor.displayName}: `);
+  for (const entry of turn.entries) {
+    const rating = ratings.get(entry.sequence);
+    const action = recordedAction(entry);
+    if (!rating) {
+      if (action.type === "concede") item.append("abandoned the game");
+      continue;
+    }
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "rated-move";
+    button.dataset.focused = String(state.review.focused === rating.index);
+    button.title = reviewTitle(rating.analysed);
+    const badge = document.createElement("span");
+    badge.className = "move-badge";
+    badge.dataset.category = rating.analysed.category;
+    badge.textContent = CATEGORY_GLYPHS[rating.analysed.category];
+    button.append(
+      badge,
+      rating.analysed.action.type === "move"
+        ? formatMove(rating.analysed.action.movement)
+        : "submit",
+    );
+    button.onclick = () =>
+      focusReview(
+        state.review.focused === rating.index ? null : rating.index,
+        true,
+      );
+    item.append(button);
   }
   return item;
 }

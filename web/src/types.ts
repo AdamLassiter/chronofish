@@ -147,6 +147,8 @@ export interface GameSummary {
   createdAt: number;
   updatedAt: number;
   finishedAt: number | null;
+  /** Lobby listings only: `done` once any engine analysis finished. */
+  analysisStatus?: AnalysisStatus["status"];
 }
 
 export interface MoveRecord {
@@ -200,6 +202,55 @@ export interface AppState {
   current: GameDetail | null;
   selected: Position | null;
   poll: ReturnType<typeof setInterval> | null;
+  /** Engine analyses of the open game, as last fetched. */
+  analyses: GameAnalyses | null;
+  /** Which finished analysis is drawn on the boards, and the move picked in it. */
+  review: { engine: string | null; focused: number | null };
+}
+
+export type MoveCategory = "blunder" | "neutral" | "good" | "brilliant";
+
+export interface AnalysedAction {
+  /** History sequence of the rated action. */
+  sequence: number;
+  side: Side;
+  action: PlayerAction;
+  category: MoveCategory;
+  /** Mover's expected score (0 to 1) before and after. */
+  before: number;
+  after: number;
+  loss: number;
+  whiteAfter: number;
+  /** The engine's choice, when it differs from the action played. */
+  best: PlayerAction | null;
+}
+
+export type CategoryCounts = Record<MoveCategory, number>;
+
+export interface AnalysisResult {
+  engine: string;
+  engineName: string;
+  whiteStart: number;
+  actions: AnalysedAction[];
+  white: CategoryCounts;
+  black: CategoryCounts;
+}
+
+export interface AnalysisStatus {
+  engine: string;
+  engineName: string;
+  status: "queued" | "running" | "done" | "failed";
+  progress: number;
+  total: number;
+  error: string | null;
+  result: AnalysisResult | null;
+  requestedAt: number;
+  finishedAt: number | null;
+}
+
+export interface GameAnalyses {
+  engines: { id: string; name: string }[];
+  analyses: AnalysisStatus[];
 }
 
 export interface ApiOptions extends Omit<RequestInit, "body"> {
@@ -222,4 +273,6 @@ export interface Point {
 export interface MoveArrow {
   from: Position;
   to: Position;
+  /** An engine suggestion rather than a move that was played. */
+  kind?: "engine";
 }

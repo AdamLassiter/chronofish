@@ -19,6 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         env::var("CHRONOFISH_DATABASE").unwrap_or_else(|_| "chronofish.sqlite3".to_owned()),
     );
     let state = AppState::open(database)?;
+    let _worker = state.spawn_job_worker();
     let listener = TcpListener::bind(address).await?;
     tracing::info!(%address, "Chronofish server listening");
     axum::serve(listener, build_app(state)).await?;

@@ -1,5 +1,6 @@
 /** Sign-in identity, the lobby, opening games and polling. */
 
+import { loadAnalyses, resetAnalyses } from "./analysis.js";
 import { api } from "./api.js";
 import { renderGame } from "./board.js";
 import { element, errorMessage, escapeHtml, notice, show } from "./dom.js";
@@ -61,6 +62,7 @@ export function updateOpponents(): void {
 
 export async function loadLobby(): Promise<void> {
   stopPolling();
+  resetAnalyses();
   const [games, users, leaders] = await Promise.all([
     api<GameSummary[]>("/api/games"),
     api<User[]>("/api/users"),
@@ -95,7 +97,13 @@ export function gameCard(game: GameSummary): HTMLButtonElement {
         : game.winnerId === user.id
           ? "Won"
           : "Lost";
-  button.innerHTML = `<strong>vs ${escapeHtml(opponent.displayName)}</strong><small>${game.ruleset} · ${new Date(game.updatedAt * 1000).toLocaleString()}</small><span class="result">${result}</span>`;
+  const analysis =
+    game.analysisStatus === "done"
+      ? '<b class="analysis-badge" title="An engine has reviewed this game">Analysed</b>'
+      : game.analysisStatus === "queued" || game.analysisStatus === "running"
+        ? '<b class="analysis-badge" data-pending="true">Analysing…</b>'
+        : "";
+  button.innerHTML = `<strong>vs ${escapeHtml(opponent.displayName)}</strong><small>${game.ruleset} · ${new Date(game.updatedAt * 1000).toLocaleString()}</small><span class="result">${result}${analysis}</span>`;
   button.onclick = () => void openGame(game.id);
   return button;
 }
@@ -105,10 +113,12 @@ export async function openGame(id: number): Promise<void> {
   state.selected = null;
   delete element("#multiverse").dataset.positioned;
   delete element("#multiverse").dataset.presentTime;
+  resetAnalyses();
   state.current = await api<GameDetail>(`/api/games/${id}`);
   renderGame();
   show("game-view");
   startPolling(id);
+  if (state.current.game.outcome) void loadAnalyses(id);
 }
 
 export function startPolling(id: number): void {
@@ -118,7 +128,9 @@ export function startPolling(id: number): void {
       try {
         const latest = await api<GameDetail>(`/api/games/${id}`);
         if (latest.summary.version !== state.current?.summary.version) {
+          const ended = latest.game.outcome && !state.current?.game.outcome;
           state.current = latest;
+          if (ended) void loadAnalyses(id);
           state.selected = null;
           renderGame();
         }

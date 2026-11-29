@@ -1,14 +1,19 @@
+mod analysis;
 mod api;
 mod db;
+mod jobs;
 mod web;
 
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use chronofish_alphazero::{AlphaNowBot, ChronofishBot, PolicyValueNetwork, SearchConfig};
 use chronofish_classic::{
     BlueshiftLevel, BobbyFissureBot, CarlsenConfig, DeepBlueshift, Grabablanca, MonteCarlsen,
 };
+use chronofish_core::Ruleset;
 use db::Database;
 
 pub use api::AppState;
@@ -30,6 +35,7 @@ impl AppState {
             "models/training/best-v2.json",
             "Chronofish and AlphaNow",
         )?;
+        let analysis_network = network.clone();
         let chronofish = network.clone().map_or_else(
             || ChronofishBot::bootstrap(search, 0x4d55_4e49_4e4e),
             |network| ChronofishBot::new(network, search, 0x4d55_4e49_4e4e),
@@ -43,6 +49,7 @@ impl AppState {
             "models/training/best-reference-v3.json",
             "Chronofish and AlphaNow (5D)",
         )?;
+        let analysis_reference_network = reference_network.clone();
         let reference_chronofish = reference_network.clone().map_or_else(
             || ChronofishBot::bootstrap(search, 0x4d55_4e49_4e4e),
             |network| ChronofishBot::new(network, search, 0x4d55_4e49_4e4e),
@@ -62,7 +69,16 @@ impl AppState {
             },
             0x4d41_474e_5553_4d43,
         );
-        Self::new(
+        let analysis_engines = analysis_engines(
+            Duration::from_millis(env_parse("CHRONOFISH_ANALYSIS_MS")?.unwrap_or(2000)),
+            SearchConfig {
+                simulations: env_parse("CHRONOFISH_ANALYSIS_SIMULATIONS")?.unwrap_or(160),
+                ..SearchConfig::default()
+            },
+            analysis_network,
+            analysis_reference_network,
+        );
+        Ok(Self::new(
             database,
             vec![
                 Box::new(BobbyFissureBot::default()),
@@ -82,8 +98,51 @@ impl AppState {
                     reference: reference_chronofish,
                 }),
             ],
-        )
+        )?
+        .with_analysis_engines(analysis_engines))
     }
+}
+
+/// Engines offered for game reviews: those that search and report a position score.
+/// Bobby Fissure (random), Grabablanca (one ply), `AlphaNow` (no search), Kairos and Loki
+/// (no score) and Monte Carlsen (noisy rollouts) can't judge moves, so aren't offered.
+fn analysis_engines(
+    blueshift_time: Duration,
+    search: SearchConfig,
+    network: Option<PolicyValueNetwork>,
+    reference_network: Option<PolicyValueNetwork>,
+) -> Vec<analysis::AnalysisEngine> {
+    const ALL: &[Ruleset] = &[
+        Ruleset::Standard,
+        Ruleset::Multiverse,
+        Ruleset::MultiverseVariant,
+    ];
+    vec![
+        analysis::AnalysisEngine {
+            id: "deep-blueshift",
+            name: "Deep Blueshift",
+            rulesets: ALL,
+            build: Arc::new(move |_| {
+                Box::new(DeepBlueshift::level(BlueshiftLevel::Hard).with_time_limit(blueshift_time))
+            }),
+        },
+        analysis::AnalysisEngine {
+            id: "chronofish",
+            name: "Chronofish",
+            rulesets: ALL,
+            build: Arc::new(move |game| {
+                let network = if game.uses_reference_rules() {
+                    &reference_network
+                } else {
+                    &network
+                };
+                Box::new(network.clone().map_or_else(
+                    || ChronofishBot::bootstrap(search, 0x4d55_4e49_4e4e),
+                    |network| ChronofishBot::new(network, search, 0x4d55_4e49_4e4e),
+                ))
+            }),
+        },
+    ]
 }
 
 struct RulesetBot<B> {
