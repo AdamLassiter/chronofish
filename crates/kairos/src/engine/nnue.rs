@@ -383,10 +383,10 @@ impl Model {
             || emb > MAX_EMB
             || hidden > MAX_HIDDEN
             || racc > MAX_RACC
-            || acc % 2 != 0
-            || emb % 8 != 0
-            || hidden % 8 != 0
-            || racc % 2 != 0
+            || !acc.is_multiple_of(2)
+            || !emb.is_multiple_of(8)
+            || !hidden.is_multiple_of(8)
+            || !racc.is_multiple_of(2)
             || acc * emb * hidden == 0
         {
             return Err(format!(
@@ -1090,13 +1090,19 @@ mod tests {
         };
         for _ in 0..200 {
             let a: Vec<u8> = (0..128)
-                .map(|_| if r() % 3 == 0 { 0 } else { (r() % 128) as u8 })
+                .map(|_| {
+                    if r().is_multiple_of(3) {
+                        0
+                    } else {
+                        (r() % 128) as u8
+                    }
+                })
                 .collect();
             let (mut s1, mut s2) = (vec![7i32; 32], vec![7i32; 32]);
             kernels::chunks4(&a, &m.l2_c, &mut s1);
             kernels::chunks4_scalar(&a, &m.l2_c, &mut s2);
             assert_eq!(s1, s2);
-            let x: Vec<i16> = (0..m.head_inputs()).map(|_| if r() % 2 == 0 { 0 } else { (r() % 65535) as i32 - 32767 } as i16).collect();
+            let x: Vec<i16> = (0..m.head_inputs()).map(|_| if r().is_multiple_of(2) { 0 } else { (r() % 65535) as i32 - 32767 } as i16).collect();
             let (mut s1, mut s2) = (vec![-3i32; 32], vec![-3i32; 32]);
             kernels::pairs(&x, &m.head_p, &mut s1);
             kernels::pairs_scalar(&x, &m.head_p, &mut s2);

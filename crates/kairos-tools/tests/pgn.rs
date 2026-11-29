@@ -187,7 +187,7 @@ fn legal_actions_round_trip() {
         let g = parse_file(&f);
         let mut s = state_from_setup(&g.setup).unwrap();
         for (i, a) in g.root.mainline().into_iter().enumerate() {
-            if i % 4 == 0 {
+            if i.is_multiple_of(4) {
                 let (hc, ss) = HcInfo::build_hc(&s);
                 for mvs in hc.search(&s, ss).take(60) {
                     check_round_trip(&s, &Action::from_moveseq(&mvs, &s), None, true);

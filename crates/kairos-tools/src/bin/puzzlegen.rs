@@ -1081,7 +1081,7 @@ fn trim_line(
     };
     let mate_end = mated(&end) == Some(true);
     for k in 0..out.len() {
-        let ks: &[String] = if k % 2 == 0 {
+        let ks: &[String] = if k.is_multiple_of(2) {
             keys.get(k / 2).map_or(&[], |v| v.as_slice())
         } else {
             &[]
@@ -1136,7 +1136,7 @@ fn line_holds(
             return false;
         }
     }
-    for j in (from + 1..line.len()).filter(|j| j % 2 == 0) {
+    for j in (from + 1..line.len()).filter(|j| j.is_multiple_of(2)) {
         let Some(ks) = keys.get(j / 2).filter(|ks| !ks.is_empty()) else {
             continue;
         };
@@ -1480,7 +1480,7 @@ fn board_features(start: &State, line: &[String], keys: &[Vec<String>]) -> Optio
     let mut choice_sum = 0.0;
     for (k, action) in line.iter().enumerate() {
         let after = play(&s, action)?;
-        if k % 2 == 0 {
+        if k.is_multiple_of(2) {
             let turn_keys = keys.get(k / 2)?;
             let moves: Vec<FullMove> = turn_keys.iter().filter_map(|t| parse_move(t)).collect();
             let (choices, _) = semimoves(&s);
@@ -1545,12 +1545,12 @@ fn board_features(start: &State, line: &[String], keys: &[Vec<String>]) -> Optio
         }
         let (lo0, hi0) = s.get_lines_range();
         let (lo1, hi1) = after.get_lines_range();
-        if k % 2 == 0 {
+        if k.is_multiple_of(2) {
             f.branches_created += ((hi1 - lo1) - (hi0 - lo0)).max(0) as usize;
         }
         prev_capture = captures(&s, action).first().copied();
         s = after;
-        if k % 2 == 0 {
+        if k.is_multiple_of(2) {
             low_lead = low_lead.min(material_lead(&s, solver));
         }
     }
@@ -1761,7 +1761,7 @@ fn themes(
     }
     let mut s = start.clone();
     for (k, action) in line.iter().enumerate() {
-        if k % 2 == 0 {
+        if k.is_multiple_of(2) {
             for tok in keys.get(k / 2).into_iter().flatten() {
                 let Some(m) = parse_move(tok) else { continue };
                 match kind_of(&s, &m) {
@@ -1798,7 +1798,7 @@ fn themes(
             }
         }
         let Some(next) = play(&s, action) else { break };
-        if k % 2 == 0 && next.has_phantom_check() {
+        if k.is_multiple_of(2) && next.has_phantom_check() {
             t.insert("check".into());
         }
         s = next;
@@ -2395,7 +2395,7 @@ fn site_line(
     for (k, a) in line.iter().enumerate() {
         let n = play(&s, a)?;
         let ((lo0, hi0), (lo1, hi1)) = (s.get_lines_range(), n.get_lines_range());
-        branches |= k % 2 == 0 && hi1 - lo1 > hi0 - lo0;
+        branches |= k.is_multiple_of(2) && hi1 - lo1 > hi0 - lo0;
         s = n;
     }
     if !branches {
@@ -2564,7 +2564,7 @@ fn main() {
             }
             let _ = writeln!(prog, "{h:016x}");
             let _ = prog.flush();
-            if seen % 50 == 0 {
+            if seen.is_multiple_of(50) {
                 println!(
                     "  {seen} searched, {found} puzzles ({:.0}s)",
                     t0.elapsed().as_secs_f64()

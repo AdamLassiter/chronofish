@@ -174,6 +174,7 @@ impl Database {
                 display_name TEXT NOT NULL,
                 password_hash TEXT,
                 is_bot INTEGER NOT NULL DEFAULT 0,
+                is_admin INTEGER NOT NULL DEFAULT 0,
                 rating INTEGER NOT NULL DEFAULT 1500,
                 games_played INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL

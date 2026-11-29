@@ -474,7 +474,7 @@ fn main() {
             let vh = m2[i] / (1.0 - b2.powi(epoch as i32));
             wd[i] -= lr / scale[i].sqrt() * mh / (vh.sqrt() + eps);
         }
-        if epoch % 250 == 0 || epoch == epochs {
+        if epoch.is_multiple_of(250) || epoch == epochs {
             let wf: Weights = std::array::from_fn(|i| wd[i] as f32);
             eprintln!(
                 "epoch {:5} train {:.6} holdout {:.6}",

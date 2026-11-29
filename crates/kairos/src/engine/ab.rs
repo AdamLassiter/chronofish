@@ -2419,7 +2419,7 @@ impl AlphaBeta {
                 return out(tried, memo);
             }
             turn += 1;
-            let use_natural = (turn % 2 == 0 && !natural_over) || best_over;
+            let use_natural = (turn.is_multiple_of(2) && !natural_over) || best_over;
             let act = if use_natural {
                 natural.next(info, s)
             } else {

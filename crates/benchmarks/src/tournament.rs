@@ -229,7 +229,9 @@ impl Bot {
         match self {
             Self::Fissure => "fissure".to_owned(),
             Self::Grabablanca => "grabablanca".to_owned(),
-            Self::Blueshift(nodes) if nodes % 1_000 == 0 => format!("blueshift-{}k", nodes / 1_000),
+            Self::Blueshift(nodes) if nodes.is_multiple_of(1_000) => {
+                format!("blueshift-{}k", nodes / 1_000)
+            }
             Self::Blueshift(nodes) => format!("blueshift-{nodes}"),
             Self::Carlsen => "carlsen".to_owned(),
             Self::AlphaNow => "alpha-now".to_owned(),
@@ -249,7 +251,7 @@ impl Bot {
             Self::Blueshift(nodes) if nodes == BlueshiftConfig::default().max_nodes => {
                 "Deep Blueshift".to_owned()
             }
-            Self::Blueshift(nodes) if nodes % 1_000 == 0 => {
+            Self::Blueshift(nodes) if nodes.is_multiple_of(1_000) => {
                 format!("Deep Blueshift {}k", nodes / 1_000)
             }
             Self::Blueshift(nodes) => format!("Deep Blueshift {nodes}"),

@@ -359,7 +359,7 @@ fn main() {
                             .ok()
                             .and_then(|v| v.parse().ok())
                             .unwrap_or(1);
-                        if (i + 1) % 7 == 0 && counts[b] < per && i + left < acts.len() {
+                        if (i + 1).is_multiple_of(7) && counts[b] < per && i + left < acts.len() {
                             counts[b] += 1;
                             writeln!(out, "# tl {}", s.active_timelines()).unwrap();
                             writeln!(
@@ -408,7 +408,10 @@ fn main() {
                         }
                         let (lo, hi) = s.get_lines_range();
                         let (amin, amax) = s.get_active_range();
-                        if (lo < amin || hi > amax) && (i + 1) % 5 == 0 && i + 6 < acts.len() {
+                        if (lo < amin || hi > amax)
+                            && (i + 1).is_multiple_of(5)
+                            && i + 6 < acts.len()
+                        {
                             n += 1;
                             writeln!(
                                 out,
@@ -504,7 +507,7 @@ fn main() {
             let mut w = std::io::BufWriter::new(std::fs::File::create(&args[3]).expect("out"));
             let mut n = 0usize;
             for (li, line) in text.lines().enumerate() {
-                if li % every != 0 {
+                if !li.is_multiple_of(every) {
                     continue;
                 }
                 let mut it = line.split('\t');
@@ -2566,7 +2569,7 @@ fn overrun(
             .filter(|x| !x.is_empty())
             .collect();
         for (k, a) in acts.iter().enumerate() {
-            if k % step == 0 {
+            if k.is_multiple_of(step) {
                 let t = Instant::now();
                 let mut last = String::new();
                 e.find_best_move(
@@ -5112,7 +5115,7 @@ fn bookexact(args: &[String], out: &mut impl Write) {
             actions
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| i % 2 == 0)
+                .filter(|(i, _)| i.is_multiple_of(2))
                 .map(|x| x.1)
                 .collect(),
             actions
@@ -5486,7 +5489,7 @@ fn bookeval(args: &[String], out: &mut impl Write) {
                         let mut f = file.lock().unwrap();
                         writeln!(f, "{}", line).unwrap();
                         f.flush().ok();
-                        if (i + 1) % 50 == 0 {
+                        if (i + 1).is_multiple_of(50) {
                             eprintln!("{}/{} {:.0}s", i + 1, total, t0.elapsed().as_secs_f64());
                         }
                     }

@@ -133,7 +133,7 @@ fn pairings(task: &Task) -> usize {
 
 /// Who plays White: alternates between pairings and from one night to the next.
 fn colours(day: u64, index: usize, first: i64, second: i64) -> (i64, i64) {
-    if (day + index as u64) % 2 == 0 {
+    if (day + index as u64).is_multiple_of(2) {
         (first, second)
     } else {
         (second, first)

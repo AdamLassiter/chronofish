@@ -261,7 +261,7 @@ pub fn run_arena_schedule_with_progress(
 ) -> ArenaReport {
     let mut report = ArenaReport::default();
     for (game_index, &ruleset) in rulesets.iter().enumerate() {
-        let candidate_side = if game_index % 2 == 0 {
+        let candidate_side = if game_index.is_multiple_of(2) {
             Side::White
         } else {
             Side::Black

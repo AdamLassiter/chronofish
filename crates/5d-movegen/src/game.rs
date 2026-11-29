@@ -1976,7 +1976,7 @@ mod tests {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
                 seed ^= seed << 17;
-                let submit = listed.contains(&PlayerAction::SubmitTurn) && seed % 3 != 0;
+                let submit = listed.contains(&PlayerAction::SubmitTurn) && !seed.is_multiple_of(3);
                 let action = if submit {
                     PlayerAction::SubmitTurn
                 } else {

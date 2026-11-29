@@ -1378,7 +1378,7 @@ fn main() {
                 let l = llr(&sh.penta, elo0, elo1, normalized);
                 let e = estimate(&sh.penta);
                 let games = sh.wdl.iter().sum::<usize>();
-                if !compact || games % 50 == 0 {
+                if !compact || games.is_multiple_of(50) {
                 println!(
                     "games {:>5} | W {:>4} D {:>4} L {:>4} | penta [{} {} {} {} {}] | Elo {:+.1} ±{:.1} nElo {:+.1} ±{:.1} LOS {:.1}% | LLR {:+.2} [{:.2},{:.2}] | avg len {:.0} | {:.0}s",
                     games,
