@@ -244,6 +244,10 @@ pub struct Game {
     pub(crate) repetition_history: Vec<u64>,
     #[serde(default)]
     pub(crate) reference: Option<crate::reference::ReferenceGame>,
+    /// A search copy: staged moves keep no undo state, notation or messages.
+    /// See [`Game::for_search`].
+    #[serde(skip)]
+    pub(crate) lean: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

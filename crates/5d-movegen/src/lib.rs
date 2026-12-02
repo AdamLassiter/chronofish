@@ -16,6 +16,7 @@ mod notation;
 mod reference;
 mod view;
 
+pub use game::RoyalSafety;
 pub use view::GameView;
 
 pub use model::{

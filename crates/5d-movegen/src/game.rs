@@ -88,6 +88,7 @@ impl Game {
             position_hash: 0,
             repetition_history: Vec::new(),
             reference: None,
+            lean: false,
         };
         game.position_hash = game.recompute_position_hash();
         game.repetition_history.push(game.position_hash);
@@ -97,6 +98,20 @@ impl Game {
     #[must_use]
     pub const fn ruleset(&self) -> Ruleset {
         self.ruleset
+    }
+
+    /// A copy for search, which only ever plays forward from it.
+    ///
+    /// Staged moves on the copy, and on copies of it, keep no undo state, notation
+    /// or messages: cloning a position mid-turn no longer copies the whole
+    /// multiverse once per staged move. Undoing a staged move is refused, and the
+    /// copy's messages and [`Game::submitted_present_time`] are not meaningful.
+    /// Standard games keep full state, since an illegal move into check is undone.
+    #[must_use]
+    pub fn for_search(&self) -> Self {
+        let mut game = self.clone();
+        game.lean = self.ruleset != Ruleset::Standard;
+        game
     }
 
     /// Starts an explicitly selected reference-engine match.
@@ -305,6 +320,9 @@ impl Game {
         if self.reference.is_some() {
             return self.undo_reference();
         }
+        if self.lean {
+            return Err(MoveError::IllegalMove);
+        }
         (self.undo_staged_move_raw() == 1)
             .then_some(())
             .ok_or(MoveError::IllegalMove)
@@ -335,6 +353,212 @@ impl Game {
             return reference.checks(self.ruleset);
         }
         self.checked_royal_positions()
+    }
+
+    /// Royal pieces of `color` that the opponent attacks on a latest board where the
+    /// opponent moves next, so the opponent can take them on its coming turn.
+    ///
+    /// Mid-turn, these are royals the mover left en prise on a board it has already
+    /// played: that board cannot be moved again this turn to save them.
+    #[must_use]
+    pub fn hanging_royals(&self, color: Color) -> Vec<Position> {
+        let opponent = color.opposite();
+        self.royal_piece_positions(color)
+            .into_iter()
+            .filter(|royal| {
+                self.timeline(royal.timeline_id)
+                    .and_then(|timeline| timeline.boards.last())
+                    .is_some_and(|board| board.side_to_move == opponent)
+                    && self.is_square_attacked(*royal, opponent)
+            })
+            .collect()
+    }
+
+    /// How exposed `color`'s royals are, from one pass over the opponent's pieces.
+    ///
+    /// Attacks arriving through time or across timelines count too: those are the
+    /// ones a player looking at one board at a time misses.
+    #[must_use]
+    pub fn royal_safety(&self, color: Color) -> RoyalSafety {
+        let [white, black] = self.royal_safety_both();
+        match color {
+            Color::White => white,
+            Color::Black => black,
+        }
+    }
+
+    /// [`Game::royal_safety`] for White and Black, from one pass over the boards.
+    #[must_use]
+    pub fn royal_safety_both(&self) -> [RoyalSafety; 2] {
+        /// A royal and the squares around it, all on the royal's board.
+        struct Zone {
+            color: Color,
+            royal: Position,
+            row: i32,
+            /// Pieces on other boards can reach it only when the opponent moves next
+            /// on its board, as for moves through time.
+            reachable: bool,
+            /// The opponent's pieces on the royal's own board, as a range of `pieces`.
+            board_pieces: std::ops::Range<usize>,
+            /// Attacked squares, indexed by `(dy + 1) * 3 + dx + 1`; the centre is the royal.
+            hit: [bool; 9],
+        }
+        let index = |color: Color| usize::from(color == Color::Black);
+        let mut zones = Vec::new();
+        // Each side's pieces as (piece, square, timeline row), board by board.
+        let mut pieces: [Vec<(Piece, Position, i32)>; 2] = [Vec::new(), Vec::new()];
+        for timeline in &self.timelines {
+            let Some(board) = timeline.boards.last() else {
+                continue;
+            };
+            let starts = [pieces[0].len(), pieces[1].len()];
+            let first_zone = zones.len();
+            for (y, rank) in (0..).zip(&board.board) {
+                for (x, square) in (0..).zip(rank) {
+                    let Some(piece) = *square else {
+                        continue;
+                    };
+                    let position = Position {
+                        timeline_id: timeline.id,
+                        time: board.time,
+                        x,
+                        y,
+                    };
+                    if Self::is_royal_piece(piece.piece_type) {
+                        zones.push(Zone {
+                            color: piece.color,
+                            royal: position,
+                            row: timeline.row,
+                            reachable: board.side_to_move == piece.color.opposite(),
+                            board_pieces: 0..0,
+                            hit: [false; 9],
+                        });
+                    }
+                    pieces[index(piece.color)].push((piece, position, timeline.row));
+                }
+            }
+            for zone in &mut zones[first_zone..] {
+                let opponent = index(zone.color.opposite());
+                zone.board_pieces = starts[opponent]..pieces[opponent].len();
+            }
+        }
+        for zone in &mut zones {
+            let opponent = &pieces[index(zone.color.opposite())];
+            let attackers = if zone.reachable {
+                &opponent[..]
+            } else {
+                &opponent[zone.board_pieces.clone()]
+            };
+            for &(piece, from, row) in attackers {
+                self.mark_zone_attacks(
+                    piece,
+                    from,
+                    row,
+                    zone.royal,
+                    zone.row,
+                    zone.reachable,
+                    &mut zone.hit,
+                );
+            }
+        }
+        let mut safety = [RoyalSafety::default(); 2];
+        for zone in &zones {
+            let side = &mut safety[index(zone.color)];
+            for (index, hit) in zone.hit.iter().enumerate() {
+                match (*hit, index == 4) {
+                    (false, _) => {}
+                    (true, true) if zone.reachable => side.hanging += 1,
+                    (true, true) => side.checked += 1,
+                    (true, false) => side.zone_attacks += 1,
+                }
+            }
+        }
+        safety
+    }
+
+    /// Marks the squares of a royal's zone that `piece` at `from` attacks.
+    ///
+    /// The 4D offset rules most pieces out for the whole zone before any full
+    /// attack test and its board lookups: leapers reach at most two steps along any
+    /// axis, and sliders move along lines where every axis they use advances equally.
+    #[allow(clippy::too_many_arguments)]
+    fn mark_zone_attacks(
+        &self,
+        piece: Piece,
+        from: Position,
+        from_row: i32,
+        royal: Position,
+        royal_row: i32,
+        reachable: bool,
+        hit: &mut [bool; 9],
+    ) {
+        let same_board = royal.timeline_id == from.timeline_id && royal.time == from.time;
+        if !same_board && !reachable {
+            return;
+        }
+        let mut time = royal.time - from.time;
+        if !same_board && time % 2 == 0 {
+            time /= 2;
+        }
+        let (rows, time) = ((royal_row - from_row).abs(), time.abs());
+        let (dx, dy) = (royal.x - from.x, royal.y - from.y);
+        let leaper = matches!(
+            piece.piece_type,
+            PieceType::Pawn
+                | PieceType::Brawn
+                | PieceType::Knight
+                | PieceType::King
+                | PieceType::CommonKing
+        );
+        // Whole-zone rejection: every square shares the royal's board, so the
+        // timeline and time steps are fixed and only x and y vary by one.
+        if leaper {
+            if rows.max(time) > 2 || dx.abs() > 3 || dy.abs() > 3 {
+                return;
+            }
+        } else if rows != 0 || time != 0 {
+            if rows != 0 && time != 0 && rows != time {
+                return;
+            }
+            let k = rows.max(time);
+            let fits = |d: i32| {
+                (-1..=1).any(|a: i32| {
+                    let step = (d + a).abs();
+                    step == 0 || step == k
+                })
+            };
+            if !fits(dx) || !fits(dy) {
+                return;
+            }
+        }
+        for dy_zone in -1..=1 {
+            for dx_zone in -1..=1 {
+                let index = usize::try_from((dy_zone + 1) * 3 + dx_zone + 1).unwrap_or(0);
+                let target = Position {
+                    x: royal.x + dx_zone,
+                    y: royal.y + dy_zone,
+                    ..royal
+                };
+                if hit[index] || !Self::in_bounds(target.x, target.y) {
+                    continue;
+                }
+                let steps = [
+                    (target.x - from.x).abs(),
+                    (target.y - from.y).abs(),
+                    rows,
+                    time,
+                ];
+                let longest = steps.into_iter().max().unwrap_or(0);
+                let possible = if leaper {
+                    longest <= 2
+                } else {
+                    steps.into_iter().all(|step| step == 0 || step == longest)
+                };
+                if possible && self.attacks_square(piece, from, target) {
+                    hit[index] = true;
+                }
+            }
+        }
     }
 
     pub(crate) fn turn_color(&self) -> Color {
@@ -630,6 +854,12 @@ impl Game {
         // Moves are staged until submit_turn accepts the whole turn. This allows
         // a side to make the multiple moves needed to advance the present line.
         let captured = self.captured_piece(to, move_kind);
+        if self.lean {
+            self.staged_turn.push(self.checkpoint());
+            self.record_staged_capture(piece.color, captured);
+            self.apply_move_unchecked(from, to, piece, move_kind);
+            return 1;
+        }
         let notation = self.move_notation(piece, from, to, move_kind);
         self.staged_turn.push(self.checkpoint());
         self.record_staged_capture(piece.color, captured);
@@ -655,6 +885,18 @@ impl Game {
     // Capture enough state to undo one staged move.
     #[allow(dead_code)]
     pub(crate) fn checkpoint(&self) -> GameCheckpoint {
+        if self.lean {
+            return GameCheckpoint {
+                turn: self.turn,
+                timelines: Vec::new(),
+                next_timeline_id: self.next_timeline_id,
+                next_black_timeline_id: self.next_black_timeline_id,
+                staged_notation: Vec::new(),
+                staged_royal_capture_by: self.staged_royal_capture_by,
+                last_message: String::new(),
+                position_hash: self.position_hash,
+            };
+        }
         GameCheckpoint {
             turn: self.turn,
             timelines: self.timelines.clone(),
@@ -1354,6 +1596,184 @@ mod tests {
             .expect("legal move");
     }
 
+    /// Royal safety by brute force: every zone square tested on its own.
+    fn royal_safety_by_brute_force(game: &Game, color: Color) -> RoyalSafety {
+        let opponent = color.opposite();
+        let mut safety = RoyalSafety {
+            hanging: game.hanging_royals(color).len(),
+            ..RoyalSafety::default()
+        };
+        for royal in game.royal_piece_positions(color) {
+            let owner_moves = game
+                .timeline(royal.timeline_id)
+                .and_then(|timeline| timeline.boards.last())
+                .is_some_and(|board| board.side_to_move == color);
+            if owner_moves && game.is_square_attacked(royal, opponent) {
+                safety.checked += 1;
+            }
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let square = Position {
+                        x: royal.x + dx,
+                        y: royal.y + dy,
+                        ..royal
+                    };
+                    if (dx, dy) != (0, 0)
+                        && Game::in_bounds(square.x, square.y)
+                        && game.is_square_attacked(square, opponent)
+                    {
+                        safety.zone_attacks += 1;
+                    }
+                }
+            }
+        }
+        safety
+    }
+
+    #[test]
+    fn royal_safety_matches_brute_force_through_random_multiverse_games() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let (mut checked, mut branched) = (0, 0);
+        for _ in 0..40 {
+            let mut game = Game::new(Ruleset::Multiverse);
+            for _ in 0..60 {
+                for color in [Color::White, Color::Black] {
+                    assert_eq!(
+                        game.royal_safety(color),
+                        royal_safety_by_brute_force(&game, color)
+                    );
+                    checked += 1;
+                }
+                if game.timelines().len() > 2 {
+                    branched += 1;
+                }
+                let actions = game.legal_actions();
+                if actions.is_empty() {
+                    break;
+                }
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let action = actions[(seed % actions.len() as u64) as usize];
+                let mut next = game.clone();
+                next.apply_action(action).expect("legal action");
+                if next.outcome().is_some() {
+                    break;
+                }
+                game = next;
+            }
+        }
+        assert!(checked > 1000);
+        // Cross-timeline attacks are what the fast path must not miss.
+        assert!(
+            branched > 200,
+            "only {branched} positions with three timelines"
+        );
+    }
+
+    #[test]
+    fn search_copies_play_exactly_like_full_games() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for ruleset in [Ruleset::Multiverse, Ruleset::MultiverseVariant] {
+            for _ in 0..20 {
+                let mut full = Game::new(ruleset);
+                let mut lean = full.for_search();
+                for _ in 0..80 {
+                    let actions = full.legal_actions();
+                    assert_eq!(actions, lean.legal_actions());
+                    assert_eq!(full.position_hash(), lean.position_hash());
+                    assert_eq!(full.turn(), lean.turn());
+                    assert_eq!(full.can_submit(), lean.can_submit());
+                    assert_eq!(full.outcome(), lean.outcome());
+                    if actions.is_empty() {
+                        break;
+                    }
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let action = actions[(seed % actions.len() as u64) as usize];
+                    full.apply_action(action).expect("legal action");
+                    lean.apply_action(action).expect("legal action");
+                    // Search clones positions as it goes; so does this.
+                    lean = lean.clone();
+                }
+            }
+        }
+        let mut lean = Game::new(Ruleset::Multiverse).for_search();
+        let action = lean.legal_actions()[0];
+        lean.apply_action(action).expect("legal action");
+        assert_eq!(lean.undo_staged_move(), Err(MoveError::IllegalMove));
+    }
+
+    /// Moves as `legal_actions` generates them, but validating every source in full.
+    fn moves_validated_one_by_one(game: &Game) -> std::collections::BTreeSet<(Position, Position)> {
+        let mut moves = std::collections::BTreeSet::new();
+        for timeline in &game.timelines {
+            let Some(board) = timeline.boards.last() else {
+                continue;
+            };
+            for y in 0..8 {
+                for x in 0..8 {
+                    let from = Position {
+                        timeline_id: timeline.id,
+                        time: board.time,
+                        x,
+                        y,
+                    };
+                    let Some(piece) = game.piece_at(from) else {
+                        continue;
+                    };
+                    game.for_each_piece_candidate_destination(from, piece, |to| {
+                        if let Some((piece, kind)) = game.legal_move_kind(from, to)
+                            && game.allows_search_move(from, to, piece, kind)
+                        {
+                            moves.insert((from, to));
+                        }
+                        true
+                    });
+                }
+            }
+        }
+        moves
+    }
+
+    #[test]
+    fn legal_actions_match_moves_validated_one_by_one() {
+        let mut seed = 0x1234_5678_9abc_def1_u64;
+        let mut positions = 0;
+        for ruleset in [Ruleset::Multiverse, Ruleset::MultiverseVariant] {
+            for _ in 0..25 {
+                let mut game = Game::new(ruleset);
+                for _ in 0..80 {
+                    let actions = game.legal_actions();
+                    let generated = actions
+                        .iter()
+                        .filter_map(|action| match action {
+                            PlayerAction::Move { movement } => Some((movement.from, movement.to)),
+                            PlayerAction::SubmitTurn => None,
+                        })
+                        .collect::<std::collections::BTreeSet<_>>();
+                    assert_eq!(generated, moves_validated_one_by_one(&game));
+                    positions += 1;
+                    if actions.is_empty() {
+                        break;
+                    }
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let action = actions[(seed % actions.len() as u64) as usize];
+                    let mut next = game.clone();
+                    next.apply_action(action).expect("legal action");
+                    if next.outcome().is_some() {
+                        break;
+                    }
+                    game = next;
+                }
+            }
+        }
+        assert!(positions > 1000);
+    }
+
     #[test]
     fn fen_describes_standard_positions() {
         let mut game = Game::new(Ruleset::Standard);
@@ -1986,4 +2406,18 @@ mod tests {
             }
         }
     }
+}
+
+/// Exposure of one side's royals; see [`Game::royal_safety`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RoyalSafety {
+    /// Royals the opponent attacks on a latest board where it moves next: it can
+    /// take them on its coming turn.
+    pub hanging: usize,
+    /// Royals attacked on their own board where their side moves next: in check, and
+    /// bound to answer it this turn.
+    pub checked: usize,
+    /// Squares next to a royal, on its own board, that the opponent attacks. Each
+    /// square counts once however many pieces hit it.
+    pub zone_attacks: usize,
 }

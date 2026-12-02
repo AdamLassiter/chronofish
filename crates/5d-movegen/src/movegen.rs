@@ -13,6 +13,7 @@ impl Game {
         let mut actions = Vec::new();
         let mut standard_probe =
             (self.ruleset == Ruleset::Standard).then(|| self.clone_for_search());
+        let present_time = self.present_time();
         for timeline in &self.timelines {
             let Some(board) = timeline.boards.last() else {
                 continue;
@@ -26,10 +27,12 @@ impl Game {
             let accepts_timeline = self.can_accept_inactive_board(source, self.turn);
             if (!self.is_active_timeline(timeline.id) && !accepts_timeline)
                 || board.side_to_move != self.turn
-                || (!accepts_timeline && self.present_time() != Some(board.time))
+                || (!accepts_timeline && present_time != Some(board.time))
             {
                 continue;
             }
+            // Every piece of the side to move on this board is now a valid source:
+            // latest, owned, and active and present or on an accepting board.
             for y in 0..BOARD_SIZE_I32 {
                 for x in 0..BOARD_SIZE_I32 {
                     let from = Position {
@@ -43,10 +46,11 @@ impl Game {
                         continue;
                     };
                     self.for_each_piece_candidate_destination(from, piece, |to| {
-                        let Some((candidate, kind)) = self.legal_move_kind(from, to) else {
+                        let Some(kind) = self.legal_move_kind_from_valid_source(from, to, piece)
+                        else {
                             return true;
                         };
-                        if !self.allows_search_move(from, to, candidate, kind) {
+                        if !self.allows_search_move(from, to, piece, kind) {
                             return true;
                         }
                         if self.ruleset == Ruleset::Standard
