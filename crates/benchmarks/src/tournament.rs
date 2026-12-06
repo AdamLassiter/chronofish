@@ -265,6 +265,16 @@ impl Bot {
         }
     }
 
+    /// Whether the two can play each other. Monte Carlsen can't play the reference
+    /// rules that Kairos and Loki require: its rollouts reach positions where proving
+    /// the legal actions runs for hours.
+    pub(crate) const fn meets(self, other: Self) -> bool {
+        !matches!(
+            (self, other),
+            (Self::Carlsen, Self::Kairos | Self::Loki) | (Self::Kairos | Self::Loki, Self::Carlsen)
+        )
+    }
+
     const fn supports(self, ruleset: Ruleset) -> bool {
         match self {
             Self::Kairos | Self::Loki => !matches!(ruleset, Ruleset::Standard),
@@ -619,7 +629,10 @@ fn round_robin(
         for opening in 0..schedule.openings {
             for first in 0..players.len() {
                 for second in first + 1..players.len() {
-                    if !players[first].supports(ruleset) || !players[second].supports(ruleset) {
+                    if !players[first].supports(ruleset)
+                        || !players[second].supports(ruleset)
+                        || !players[first].meets(players[second])
+                    {
                         continue;
                     }
                     for (white, black) in [(first, second), (second, first)] {

@@ -172,13 +172,18 @@ fn run(state: &AppState, job: &Job, action_limit: i64) -> Result<serde_json::Val
                 .copied()
                 .filter(|id| state.bots[id].supported_rulesets.contains(&ruleset))
                 .collect();
-            (ruleset, plan(&players, &ladder))
+            let tasks = plan(&players, &ladder)
+                .into_iter()
+                .filter_map(|task| compatible_task(task, |a, b| compatible(state, a, b)))
+                .collect();
+            (ruleset, tasks)
         })
         .collect();
     let total: usize = schedule
         .iter()
         .flat_map(|(_, tasks)| tasks.iter().map(pairings))
         .sum();
+    retire_unscheduled(state, &mut progress, &schedule)?;
     let mut tournament = Tournament {
         state,
         job: job.id,
@@ -205,6 +210,71 @@ fn run(state: &AppState, job: &Job, action_limit: i64) -> Result<serde_json::Val
         }
     }
     serde_json::to_value(&progress).map_err(|error| error.to_string())
+}
+
+/// Whether two bots can meet: a bot that requires reference rules can only face one
+/// that can play them.
+fn compatible(state: &AppState, first: i64, second: i64) -> bool {
+    let (first, second) = (&state.bots[&first], &state.bots[&second]);
+    (second.reference_capable || !first.reference_rules)
+        && (first.reference_capable || !second.reference_rules)
+}
+
+/// The task without the pairings that can't be played; none if nothing is left.
+fn compatible_task(task: Task, compatible: impl Fn(i64, i64) -> bool) -> Option<Task> {
+    match task {
+        Task::Single(first, second) => compatible(first, second).then_some(task),
+        Task::Ladder(opponent, rungs) => {
+            let rungs: Vec<i64> = rungs
+                .into_iter()
+                .filter(|&rung| compatible(rung, opponent))
+                .collect();
+            (!rungs.is_empty()).then_some(Task::Ladder(opponent, rungs))
+        }
+    }
+}
+
+/// Settles a game an earlier run left open whose pairing is no longer scheduled, by
+/// the same evaluation as the action limit, so it doesn't stay active forever.
+fn retire_unscheduled(
+    state: &AppState,
+    progress: &mut Progress,
+    schedule: &[(Ruleset, Vec<Task>)],
+) -> Result<(), String> {
+    let Some(id) = progress.current_game else {
+        return Ok(());
+    };
+    let database = &state.database;
+    let Some(stored) = database
+        .game_by_id(id)
+        .map_err(|error| error.to_string())?
+        .filter(|stored| stored.status == "active")
+    else {
+        return Ok(());
+    };
+    let (white, black) = (stored.attacker.id, stored.defender.id);
+    let scheduled = schedule.iter().any(|(ruleset, tasks)| {
+        *ruleset == stored.ruleset
+            && tasks.iter().any(|task| match task {
+                Task::Single(first, second) => {
+                    (white, black) == (*first, *second) || (white, black) == (*second, *first)
+                }
+                Task::Ladder(opponent, rungs) => rungs.iter().any(|rung| {
+                    (white, black) == (*rung, *opponent) || (white, black) == (*opponent, *rung)
+                }),
+            })
+    });
+    if scheduled {
+        return Ok(());
+    }
+    let (winner, reason) = adjudicate(&stored.game);
+    let reason = reason.replace("ActionLimit", "Withdrawn");
+    tracing::warn!(game = id, %reason, "tournament game no longer scheduled; adjudicated");
+    database
+        .finish_game(id, winner, &reason)
+        .map_err(|error| error.to_string())?;
+    progress.current_game = None;
+    Ok(())
 }
 
 fn ladder_ids(state: &AppState) -> Result<Vec<i64>, String> {
@@ -447,6 +517,119 @@ mod tests {
         );
         // A ladder level that doesn't play the ruleset drops out of it.
         assert_eq!(plan(&[1, 11], &[10, 11]), [Task::Ladder(1, vec![11])]);
+    }
+
+    #[test]
+    fn incompatible_pairings_drop_out_of_their_tasks() {
+        // Bot 3 can't meet bot 1.
+        let compatible = |a: i64, b: i64| !matches!((a.min(b), a.max(b)), (1, 3));
+        assert_eq!(compatible_task(Task::Single(1, 3), compatible), None);
+        assert_eq!(
+            compatible_task(Task::Single(2, 3), compatible),
+            Some(Task::Single(2, 3))
+        );
+        assert_eq!(
+            compatible_task(Task::Ladder(1, vec![2, 3]), compatible),
+            Some(Task::Ladder(1, vec![2]))
+        );
+        assert_eq!(compatible_task(Task::Ladder(3, vec![1]), compatible), None);
+    }
+
+    /// Plays its first legal action, with reference-rule needs set per test.
+    struct Stub {
+        username: &'static str,
+        requires: bool,
+        capable: bool,
+    }
+
+    impl AiPlayer for Stub {
+        fn profile(&self) -> chronofish_core::AiProfile {
+            chronofish_core::AiProfile {
+                username: self.username,
+                display_name: self.username,
+            }
+        }
+        fn supports_ruleset(&self, ruleset: Ruleset) -> bool {
+            // Like Kairos, a bot that requires reference rules plays only 5D chess.
+            !self.requires || ruleset != Ruleset::Standard
+        }
+        fn requires_reference_rules(&self) -> bool {
+            self.requires
+        }
+        fn supports_reference_rules(&self) -> bool {
+            self.capable
+        }
+        fn choose_action(&mut self, game: &Game) -> Result<chronofish_core::AiDecision, String> {
+            let action = *game.legal_actions().first().ok_or("no action")?;
+            Ok(chronofish_core::AiDecision {
+                action,
+                principal_variation: vec![action],
+                root_value: None,
+            })
+        }
+    }
+
+    #[test]
+    fn a_bot_without_reference_rules_never_meets_one_that_requires_them() {
+        let stub = |username, requires, capable| -> Box<dyn AiPlayer> {
+            Box::new(Stub {
+                username,
+                requires,
+                capable,
+            })
+        };
+        let state = AppState::new(
+            Database::in_memory().expect("database"),
+            vec![
+                stub("bot-referee", true, true),
+                stub("bot-rollouts", false, false),
+                stub("bot-plain", false, true),
+            ],
+        )
+        .expect("state");
+        let id = |name: &str| {
+            state
+                .database
+                .auth_by_username(name)
+                .unwrap()
+                .unwrap()
+                .user
+                .id
+        };
+        let (referee, rollouts) = (id("bot-referee"), id("bot-rollouts"));
+        // An earlier run left the now-unscheduled pairing open mid-game.
+        let open = state
+            .database
+            .create_game(&Game::new_reference(Ruleset::Multiverse), rollouts, referee)
+            .unwrap();
+        enqueue(&state, 3, None).unwrap();
+        let mut job = state.database.claim_next_job(TOURNAMENT).unwrap().unwrap();
+        job.result = Some(serde_json::json!({ "played": [], "currentGame": open.id }));
+
+        let progress: Progress = serde_json::from_value(run(&state, &job, 12).unwrap()).unwrap();
+        let referee_vs_rollouts = |game: &&Played| {
+            [game.white, game.black].contains(&referee)
+                && [game.white, game.black].contains(&rollouts)
+        };
+        assert!(
+            !progress
+                .played
+                .iter()
+                .any(|game| referee_vs_rollouts(&game))
+        );
+        // In each 5D ruleset, two of the three pairings are playable; standard chess
+        // has only the two bots without reference rules.
+        assert_eq!(progress.played.len(), 2 + 2 + 1);
+        let settled = state.database.game_by_id(open.id).unwrap().unwrap();
+        assert_eq!(settled.status, "finished");
+        assert!(
+            settled
+                .outcome_reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("Withdrawn")),
+            "{:?}",
+            settled.outcome_reason
+        );
     }
 
     #[test]

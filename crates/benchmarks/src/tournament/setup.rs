@@ -838,7 +838,10 @@ impl Plan {
             for &ruleset in rulesets {
                 for (index, &first) in players.iter().enumerate() {
                     for &second in &players[index + 1..] {
-                        if first.supports(ruleset) && second.supports(ruleset) {
+                        if first.supports(ruleset)
+                            && second.supports(ruleset)
+                            && first.meets(second)
+                        {
                             let pair = 2 * arguments.openings;
                             games += pair;
                             let per_action = f64::midpoint(

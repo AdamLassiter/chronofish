@@ -132,6 +132,12 @@ impl AiPlayer for MonteCarlsen {
         }
     }
 
+    /// Reference rules prove every listed action completes a legal turn. Random
+    /// rollouts reach many-timeline positions where that proof runs for hours.
+    fn supports_reference_rules(&self) -> bool {
+        false
+    }
+
     fn choose_action(&mut self, game: &Game) -> Result<AiDecision, String> {
         let root_actions = self.untried(game);
         if root_actions.is_empty() {

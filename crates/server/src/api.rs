@@ -26,6 +26,8 @@ use crate::web;
 pub(crate) struct BotEntry {
     pub supported_rulesets: Vec<Ruleset>,
     pub reference_rules: bool,
+    /// False for a bot that can't play the reference rules other bots require.
+    pub reference_capable: bool,
     /// Held only while this bot chooses an action. Bots keep search state between
     /// calls, so one bot thinks about one position at a time; different bots run in
     /// parallel.
@@ -217,6 +219,7 @@ impl AppState {
                 BotEntry {
                     supported_rulesets,
                     reference_rules: player.requires_reference_rules(),
+                    reference_capable: player.supports_reference_rules(),
                     player: Mutex::new(player),
                 },
             );

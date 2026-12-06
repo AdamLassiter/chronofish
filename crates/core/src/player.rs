@@ -14,6 +14,10 @@ pub trait AiPlayer: Send {
     fn requires_reference_rules(&self) -> bool {
         false
     }
+    /// Whether the bot can play under reference rules, against a bot that requires them.
+    fn supports_reference_rules(&self) -> bool {
+        true
+    }
     /// Choose the next action in the current position.
     ///
     /// # Errors

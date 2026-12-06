@@ -61,7 +61,7 @@ impl Default for BlueshiftConfig {
     fn default() -> Self {
         Self {
             max_nodes: BlueshiftLevel::Hard.max_nodes(),
-            max_depth: 8,
+            max_depth: 24,
             quiescence_depth: 4,
             time_limit: None,
         }
